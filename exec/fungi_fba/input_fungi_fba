@@ -124,6 +124,9 @@ chem_species.kg = 4.0
 chem_species.kv = 40000.0
 chem_species.kb = 4.0
 chem_species.kbv = 4000.0
+# With 1, fungal particle plotfields cell_volume_growth_rate (FBA) and
+# abc_volume_growth_rate (ABC) are evaluated at the same last chemistry
+# substep in cm^3/s. Set to 0 for an independent ABC trajectory.
 chem_species.use_fba_growth = 1
 chem_species.fba_debug = 1
 chem_species.fba_sbml_file = "MODEL1604280024.xml"

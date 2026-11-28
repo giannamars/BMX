@@ -305,52 +305,47 @@ bmx::bmx_calc_txfr_particle (Real time, Real dt)
            amrex::Abort("Dont know this deposition scheme in calc_txfr_particle");
 
 #ifdef NEW_CHEM
-        if (BMXChemistry::use_fba_growth) {
-          for (int pid = 0; pid < np; ++pid) {
-            BMXParticleContainer::ParticleType& p = pstruct[pid];
-            GpuArray<Real, interp_ncomp> interp_loc;
-            GpuArray<Real, 1> interp_vloc;
-            GpuArray<Real, 1> interp_nloc;
-
+        const bool use_fba_growth = BMXChemistry::use_fba_growth;
+        if (use_fba_growth && np > 0) {
+          Gpu::DeviceVector<BMXFBA::ParticleInput> inputs(np);
+          auto* input = inputs.data();
+          amrex::ParallelFor(np, [=] AMREX_GPU_DEVICE (int pid) noexcept {
+            const auto& particle = pstruct[pid];
+            Real a_out;
             if (l_cnc_deposition_scheme == 0) {
-              one_to_one_interp(p.pos(), &interp_loc[0],
-                                interp_array, plo, dxi, interp_ncomp);
-            } else if (l_cnc_deposition_scheme == 1) {
-              trilinear_interp(p.pos(), &interp_loc[0],
-                               interp_array, plo, dxi, interp_ncomp);
+              one_to_one_interp(particle.pos(), &a_out, interp_array, plo, dxi, 1);
+            } else {
+              trilinear_interp(particle.pos(), &a_out, interp_array, plo, dxi, 1);
             }
-            if (l_vf_deposition_scheme == 0) {
-              one_to_one_interp(p.pos(), &interp_vloc[0],
-                                interp_varray, plo, dxi, 1);
-            } else if (l_vf_deposition_scheme == 1) {
-              trilinear_interp(p.pos(), &interp_vloc[0],
-                               interp_varray, plo, dxi, 1);
-            }
-            one_to_one_interp(p.pos(), &interp_nloc[0],
-                              interp_narray, plo, dxi, 1);
-
-            Real *cell_par = &p.rdata(0);
-            cell_par[realIdx::fba_mu] = BMXFBA::compute_fba_growth_rate_hr(
-                cell_par, &p.rdata(realIdx::first_data), &interp_loc[0],
-                interp_vloc[0], interp_nloc[0], p.idata(intIdx::cell_type),
-                time, p.idata(intIdx::id));
-
+            input[pid] = {particle.rdata(realIdx::area), particle.rdata(realIdx::vol),
+                          particle.rdata(realIdx::first_data), a_out,
+                          particle.idata(intIdx::cell_type), particle.idata(intIdx::id)};
+          });
+          Gpu::HostVector<BMXFBA::ParticleInput> host_inputs(np);
+          Gpu::copy(Gpu::deviceToHost, inputs.begin(), inputs.end(), host_inputs.begin());
+          Gpu::HostVector<Real> host_rates(np);
+          for (int pid = 0; pid < np; ++pid) {
+            host_rates[pid] = BMXFBA::compute_fba_growth_rate_hr(host_inputs[pid], time);
             if (BMXChemistry::fba_debug) {
-              amrex::Print() << "FBA mu particle " << (int)p.id()
-                             << " cell_type " << p.idata(intIdx::cell_type)
-                             << " mu_hr " << cell_par[realIdx::fba_mu]
-                             << " vf " << interp_vloc[0]
-                             << " npart " << interp_nloc[0]
-                             << std::endl;
+              amrex::Print() << "FBA mu particle " << host_inputs[pid].particle_id
+                             << " cell_type " << host_inputs[pid].cell_type
+                             << " mu_hr " << host_rates[pid] << std::endl;
             }
           }
+          Gpu::DeviceVector<Real> rates(np);
+          Gpu::copy(Gpu::hostToDevice, host_rates.begin(), host_rates.end(), rates.begin());
+          const Real* rate = rates.data();
+          amrex::ParallelFor(np, [=] AMREX_GPU_DEVICE (int pid) noexcept {
+            pstruct[pid].rdata(realIdx::fba_mu) = rate[pid];
+          });
+          Gpu::streamSynchronize();
         }
 #endif
 
         int nloop = m_nloop;
         amrex::ParallelFor(np,
             [pstruct,interp_array,interp_varray,interp_narray,plo,dxi,grid_vol,dt,
-             nloop,chempar,l_cnc_deposition_scheme,l_vf_deposition_scheme,interp_gxarray,
+             nloop,chempar,use_fba_growth,l_cnc_deposition_scheme,l_vf_deposition_scheme,interp_gxarray,
             interp_gyarray,interp_gzarray]
             AMREX_GPU_DEVICE (int pid) noexcept
               {
@@ -445,7 +440,7 @@ bmx::bmx_calc_txfr_particle (Real time, Real dt)
               printf("   time increment           : %16.8e\n",dt);
 #endif
               xferMeshToParticleAndUpdateChem(grid_vol*interp_vloc[0], interp_nloc[0], cell_par,
-                                              &interp_loc[0], p_vals, dt, nloop, chempar, cell_ipar);
+                                              &interp_loc[0], p_vals, dt, nloop, chempar, cell_ipar, use_fba_growth);
 #endif
             });
       } // pti

@@ -75,7 +75,8 @@ struct realIdx
   // Host-computed specific growth rate from FBA/COMETS, in 1/hr.
   // Stored in the uncharacterized real block so the particle layout stays
   // backward compatible.
-  static constexpr int fba_mu = first_data + NUM_CHEM_COMPONENTS;
+  static constexpr int fba_mu = first_data + 2*NUM_CHEM_COMPONENTS - 2;
+  static constexpr int abc_dvdt = first_data + 2*NUM_CHEM_COMPONENTS - 1;
 };
 
 /**

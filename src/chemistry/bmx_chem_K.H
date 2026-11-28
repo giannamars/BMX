@@ -1438,7 +1438,7 @@ void cleanupFusionBond(int *ipar , int *jpar, int me)
 AMREX_GPU_HOST_DEVICE AMREX_INLINE
 void xferMeshToParticleAndUpdateChem(Real grid_vol, Real npart,
     Real *cell_par, Real *mesh_vals, Real *p_vals, Real dt, int nloop,
-    Real *chempar, int *cell_ipar)
+    Real *chempar, int *cell_ipar, bool use_fba_growth)
 {
   Real k1, k2, k3, kr1, kr2, kr3, kg, kv;
   Real k4, k5, k6, k7, kr4, kr5, kr6, kr7, kb, kbv;
@@ -1446,6 +1446,7 @@ void xferMeshToParticleAndUpdateChem(Real grid_vol, Real npart,
   int cell_type =  cell_ipar[intIdx::cell_type];
   bool is_tip = (cell_ipar[intIdx::position] == siteLocation::TIP);
   Real radius_max, length_max;
+  cell_par[realIdx::abc_dvdt] = 0.0;
 
   k1 = chempar[0];
   k2 = chempar[1];
@@ -1587,8 +1588,6 @@ void xferMeshToParticleAndUpdateChem(Real grid_vol, Real npart,
   p_vals[5] = cA;
   p_vals[6] = cB;
   p_vals[7] = cC;
-  p_vals[8] = cD;
-  p_vals[9] = cE;
 
   p_vals[10] = 0.0;
   p_vals[11] = 0.0;
@@ -1916,18 +1915,13 @@ void xferMeshToParticleAndUpdateChem(Real grid_vol, Real npart,
     // ********************************************************************
     Real dV;
     if (cell_type == cellType::FUNGI) {
-#ifndef AMREX_USE_GPU
-      if (BMXChemistry::use_fba_growth) {
-        Real fba_mu = cell_par[realIdx::fba_mu];
-        // Host-supplied specific growth rate from FBA/COMETS, in 1/hr.
-        // Convert to the BMX time base before using it as a volume source.
-        rV = (std::max(fba_mu,0.0) / 3600.0) * orig_cell_vol;
-      } else {
-        rV =  kv*cB*orig_cell_vol;
-      }
-#else
-      rV =  kv*cB*orig_cell_vol;
-#endif
+      const Real abc_rate = kv*cB*orig_cell_vol;
+      const bool can_grow = cell_par[realIdx::radius] < radius_max ||
+                            (is_tip && cell_par[realIdx::c_length] < length_max);
+      cell_par[realIdx::abc_dvdt] = can_grow ? abc_rate : 0.0;
+      rV = use_fba_growth
+          ? (can_grow ? std::max(cell_par[realIdx::fba_mu], Real(0)) * orig_cell_vol / 3600.0 : 0.0)
+          : abc_rate;
       rB = -kg*cB;
       dB3 = dtp*rB;
       cB += dB3;
@@ -2262,13 +2256,11 @@ void xferMeshToParticleAndUpdateChem(Real grid_vol, Real npart,
   p_vals[5] = cA;
   p_vals[6] = cB;
   p_vals[7] = cC;
-  p_vals[8] = cD;
-  p_vals[9] = cE;
   p_vals[0] = p_vals[5];
   p_vals[1] = p_vals[6];
   p_vals[2] = p_vals[7];
-  p_vals[3] = p_vals[8];
-  p_vals[4] = p_vals[9];
+  p_vals[3] = cD;
+  p_vals[4] = cE;
 
 #if 0
   if (p_vals[1] > 1.0e-7) {
@@ -2295,8 +2287,6 @@ initExchange(Real *par, int *ipar)
     cnc[5] = 0.0;
     cnc[6] = 0.0;
     cnc[7] = 0.0;
-    cnc[8] = 0.0;
-    cnc[9] = 0.0;
   }
 }
 /**

@@ -238,16 +238,19 @@ bmx::WritePlotFile (std::string& plot_file, int nstep, Real time )
         real_comp_names.push_back("random_vz");
         Vector<int> write_real_comp = Vector<int>(MAX_CHEM_REAL_VAR,1);
         int i;
-        int generic_real_idx = 0;
         for (i=realIdx::count-1; i<MAX_CHEM_REAL_VAR; i++) {
           if (i == realIdx::fba_mu) {
             real_comp_names.push_back("fba_mu");
+          } else if (i == realIdx::abc_dvdt) {
+            real_comp_names.push_back("abc_volume_growth_rate");
+          } else if (i == realIdx::first_data + NUM_CHEM_COMPONENTS) {
+            real_comp_names.push_back("A_exchange_scratch");
           } else {
             char c[2];
             c[1] = '\0';
-            c[0] = static_cast<char>(static_cast<int>('A')+generic_real_idx%26);
+            const int offset = i - realIdx::first_data;
+            c[0] = static_cast<char>('A' + offset - (offset > NUM_CHEM_COMPONENTS));
             real_comp_names.push_back(c);
-            generic_real_idx++;
           }
         }
         int_comp_names.push_back("num_reals");

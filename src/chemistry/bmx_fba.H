@@ -11,14 +11,12 @@ namespace BMXFBA
   void initialize_from_sbml(const std::string& sbml_file);
   const std::string& sbml_model_path();
 
-  Real compute_fba_growth_rate_hr(const Real* cell_par,
-                                  const Real* p_vals,
-                                  const Real* fluid_vals,
-                                  Real volume_fraction,
-                                  Real particle_count,
-                                  int cell_type,
-                                  Real time,
-                                  int particle_id);
+  struct ParticleInput {
+    Real area, volume, a_in, a_out;
+    int cell_type, particle_id;
+  };
+
+  Real compute_fba_growth_rate_hr(const ParticleInput& particle, Real time);
 }
 
 #endif

@@ -60,7 +60,9 @@ namespace
 
   std::string xml_attribute(const std::string& line, const std::string& attribute);
   void parse_sbml_metadata(const std::string& path);
+#ifdef BMX_USE_LIBSBML
   void load_cache_from_model(const Model* model);
+#endif
   void print_exchange_bounds();
   double specific_flux_cap_from_concentration(double concentration_mol_per_cm3,
                                              double cell_area_cm2,
@@ -518,9 +520,7 @@ sbml_model_path()
 }
 
 Real
-compute_fba_growth_rate_hr(const Real* cell_par, const Real* p_vals, const Real* fluid_vals,
-                           Real /*volume_fraction*/, Real /*particle_count*/, int cell_type,
-                           Real time, int particle_id)
+compute_fba_growth_rate_hr(const ParticleInput& particle, Real time)
 {
 #ifndef BMX_USE_LIBSBML
   return 0.0;
@@ -537,24 +537,20 @@ compute_fba_growth_rate_hr(const Real* cell_par, const Real* p_vals, const Real*
   const double infinity = solver.infinity();
   std::vector<operations_research::MPVariable*> flux_variables;
   flux_variables.reserve(cache.reactions.size());
+  const double glucose_cap = specific_flux_cap_from_concentration(particle.a_out, particle.area, particle.volume);
 
   for (const auto& reaction : cache.reactions) {
     double lower_bound = std::isfinite(reaction.lower_bound) ? reaction.lower_bound : -infinity;
     const double upper_bound = std::isfinite(reaction.upper_bound) ? reaction.upper_bound : infinity;
 
-    if (reaction.id == "R_Ex_C00031" && cell_type == cellType::FUNGI && cell_par != nullptr && fluid_vals != nullptr) {
-      const double aout = static_cast<double>(fluid_vals[0]);
-      const double ain = (p_vals != nullptr) ? static_cast<double>(p_vals[0]) : 0.0;
-      const double cell_area = static_cast<double>(cell_par[realIdx::area]);
-      const double cell_volume = static_cast<double>(cell_par[realIdx::vol]);
-      const double glucose_cap = specific_flux_cap_from_concentration(aout, cell_area, cell_volume);
+    if (reaction.id == "R_Ex_C00031" && particle.cell_type == cellType::FUNGI) {
       lower_bound = std::max(lower_bound, -glucose_cap);
 
       if (BMXChemistry::fba_debug) {
-        amrex::Print() << "FBA A/C check A_in=" << ain
-                       << " A_out=" << aout
-                       << " area=" << cell_area
-                       << " vol=" << cell_volume
+        amrex::Print() << "FBA A/C check A_in=" << particle.a_in
+                       << " A_out=" << particle.a_out
+                       << " area=" << particle.area
+                       << " vol=" << particle.volume
                        << " cap=" << glucose_cap
                        << std::endl;
       }
@@ -627,15 +623,8 @@ compute_fba_growth_rate_hr(const Real* cell_par, const Real* p_vals, const Real*
     }
   }
 
-  if (cell_par != nullptr) {
-    const double a_in = (p_vals != nullptr) ? static_cast<double>(p_vals[0]) : 0.0;
-    const double a_out = (fluid_vals != nullptr) ? static_cast<double>(fluid_vals[0]) : 0.0;
-    const double cell_area = static_cast<double>(cell_par[realIdx::area]);
-    const double cell_volume = static_cast<double>(cell_par[realIdx::vol]);
-    const double glucose_cap = specific_flux_cap_from_concentration(a_out, cell_area, cell_volume);
-    append_fba_debug_row(time, particle_id, cell_type, a_in, a_out, glucose_cap,
-                         objective_value, objective_value, flux_by_id);
-  }
+  append_fba_debug_row(time, particle.particle_id, particle.cell_type, particle.a_in, particle.a_out,
+                       glucose_cap, objective_value, objective_value, flux_by_id);
 
   return static_cast<Real>(objective_value);
 #else
