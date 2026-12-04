@@ -26,10 +26,14 @@
 #include <sbml/SpeciesReference.h>
 #include <sbml/Parameter.h>
 // Some libSBML builds export the classes into the global namespace, others
-// (e.g. the conda-forge build) keep them in libsbml; qualify them here so the
-// unqualified uses below work with both.
+// (e.g. the conda-forge build) keep them in libsbml. CMake feature-tests the
+// installed headers (src/chemistry/CMakeLists.txt) and defines
+// BMX_LIBSBML_HAS_NAMESPACE only when the namespace exists, so the
+// unqualified uses below work with both layouts.
+#ifdef BMX_LIBSBML_HAS_NAMESPACE
 using namespace libsbml;
-#endif
+#endif  // BMX_LIBSBML_HAS_NAMESPACE
+#endif  // BMX_USE_LIBSBML
 
 #ifdef BMX_USE_ORTOOLS
 #include "ortools/linear_solver/linear_solver.h"

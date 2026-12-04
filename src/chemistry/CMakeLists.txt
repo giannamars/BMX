@@ -11,6 +11,21 @@ if (BMX_USE_LIBSBML)
    find_package(LibSBML REQUIRED MODULE)
    target_link_libraries(bmxcore PUBLIC LibSBML::LibSBML)
    target_compile_definitions(bmxcore PUBLIC BMX_USE_LIBSBML)
+
+   # libSBML distributions differ: some wrap the API in namespace libsbml
+   # (e.g. conda-forge builds), others export the classes into the global
+   # namespace. Detect which layout these headers use so bmx_fba.cpp emits
+   # its using-declaration only when the namespace actually exists.
+   include(CheckCXXSourceCompiles)
+   set(CMAKE_REQUIRED_INCLUDES "${LibSBML_INCLUDE_DIR}")
+   check_cxx_source_compiles(
+      "#include <sbml/SBMLDocument.h>
+       int main() { libsbml::SBMLDocument* d = nullptr; return d == nullptr ? 0 : 1; }"
+      BMX_LIBSBML_HAS_NAMESPACE)
+   unset(CMAKE_REQUIRED_INCLUDES)
+   if (BMX_LIBSBML_HAS_NAMESPACE)
+      target_compile_definitions(bmxcore PUBLIC BMX_LIBSBML_HAS_NAMESPACE)
+   endif ()
 endif ()
 
 if (BMX_USE_ORTOOLS)
