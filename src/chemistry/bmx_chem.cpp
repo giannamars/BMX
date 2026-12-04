@@ -36,6 +36,13 @@ amrex::Real BMXChemistry::radius_max = 0.0;
 amrex::Real BMXChemistry::length_max = 0.0;
 bool BMXChemistry::use_fba_growth = false;
 bool BMXChemistry::fba_debug = false;
+int BMXChemistry::fba_uptake_is_monod = 0;
+amrex::Real BMXChemistry::fba_transfer_rate = 0.0;
+amrex::Real BMXChemistry::fba_monod_K = 0.0;
+amrex::Real BMXChemistry::fba_v_max = 0.0;
+amrex::Real BMXChemistry::fba_gdw_density = 1.0;
+int BMXChemistry::fba_ledger_int = 1;
+std::string BMXChemistry::fba_ledger_file = "fba_mass_balance.csv";
 amrex::Real BMXChemistry::p_overlap = 0.0;
 amrex::Real BMXChemistry::fusion_prob= 0.0;
 amrex::Real BMXChemistry::scale_inc= 0.001;
@@ -64,7 +71,11 @@ BMXChemistry::BMXChemistry()
 {
   p_num_species = NUM_CHEM_COMPONENTS;
   p_num_ivals = 0;
-  p_num_reals = 3*p_num_species;
+  // 3*N covers concentrations + buffers + mesh increments; +2 for the
+  // FBA glucose-coupling slots (fba_dglucose, fba_glucose_exchange_flux).
+  // copyChildParameters copies p_num_reals + realIdx::count - 1 reals, so
+  // split/fusion propagate the new slots correctly.
+  p_num_reals = 3*p_num_species + 2;
   p_num_ints = 0;
   p_inc_offset = 2*p_num_species;
   p_verbose = false;
@@ -126,6 +137,48 @@ void BMXChemistry::setParams(const char* /*file*/)
   pp.query("fba_debug",fba_debug);
   std::string fba_sbml_file;
   pp.query("fba_sbml_file", fba_sbml_file);
+
+  // FBA-mesh coupling parameters. Only meaningful when use_fba_growth = 1.
+  std::string fba_uptake_law = "linear";
+  pp.query("fba_uptake_law", fba_uptake_law);
+  if (fba_uptake_law == "linear") {
+    fba_uptake_is_monod = 0;
+  } else if (fba_uptake_law == "monod") {
+    fba_uptake_is_monod = 1;
+  } else {
+    amrex::Abort("chem_species.fba_uptake_law must be \"linear\" or \"monod\"");
+  }
+
+  // Linear law: membrane transfer rate in cm/s; default to the ABC k1 so the
+  // cap matches the legacy exchange coefficient when unset.
+  fba_transfer_rate = k1;
+  pp.query("fba_transfer_rate", fba_transfer_rate);
+
+  // Monod law: half-saturation (mol/cm3) and max specific uptake
+  // (mmol/gDW/hr). Required when fba_uptake_law = monod.
+  fba_monod_K = 0.0;
+  pp.query("fba_monod_K", fba_monod_K);
+  fba_v_max = 0.0;
+  pp.query("fba_v_max", fba_v_max);
+  if (fba_uptake_is_monod) {
+    if (fba_monod_K <= 0.0) {
+      amrex::Abort("chem_species.fba_monod_K must be set (> 0) when fba_uptake_law = monod");
+    }
+    if (fba_v_max <= 0.0) {
+      amrex::Abort("chem_species.fba_v_max must be set (> 0) when fba_uptake_law = monod");
+    }
+  }
+
+  // Cell dry mass density used to convert specific fluxes to moles.
+  fba_gdw_density = 1.0;
+  pp.query("fba_gdw_density", fba_gdw_density);
+
+  // Mass-balance ledger cadence (steps; 0 disables) and output path.
+  fba_ledger_int = 1;
+  pp.query("fba_ledger_int", fba_ledger_int);
+  fba_ledger_file = "fba_mass_balance.csv";
+  pp.query("fba_ledger_file", fba_ledger_file);
+
   if (use_fba_growth) {
     BMXFBA::initialize_from_sbml(fba_sbml_file);
   }

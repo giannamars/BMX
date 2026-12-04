@@ -10,12 +10,14 @@
 #include <AMReX_REAL.H>
 #include <AMReX_GpuContainers.H>
 
+#include <string>
+
 /**
  * These two values need to be coordinated with the number of variables
  * defined in the realIdx and intIdx enumerations, plus the number of
  * variables in the undefined blocks */
 #define NUM_CHEM_COMPONENTS 5
-#define MAX_CHEM_REAL_VAR 28 + 3*NUM_CHEM_COMPONENTS
+#define MAX_CHEM_REAL_VAR 28 + 3*NUM_CHEM_COMPONENTS + 2
 #define MAX_CHEM_INT_VAR 35
 
 using amrex::Real;
@@ -77,6 +79,16 @@ struct realIdx
   // backward compatible.
   static constexpr int fba_mu = first_data + 2*NUM_CHEM_COMPONENTS - 2;
   static constexpr int abc_dvdt = first_data + 2*NUM_CHEM_COMPONENTS - 1;
+
+  // FBA-mesh glucose coupling slots. These live AFTER the concentration
+  // increment block (first_data + 2*N .. first_data + 3*N - 1), which is the
+  // range deposited to the mesh by bmx_calc_txfr_fluid, so they must not
+  // overlap it. fba_dglucose is the SIGNED net moles removed from the medium
+  // this step (positive = uptake, negative = secretion back to the medium);
+  // fba_glucose_exchange_flux is the signed specific exchange in mmol/gDW/hr.
+  static constexpr int fba_dglucose = first_data + 3*NUM_CHEM_COMPONENTS;
+  static constexpr int fba_glucose_exchange_flux =
+    first_data + 3*NUM_CHEM_COMPONENTS + 1;
 };
 
 /**
@@ -237,6 +249,27 @@ class BMXChemistry
 
   // if true, print host-computed FBA growth rate per particle
   static bool fba_debug;
+
+  // FBA-mesh coupling parameters (all under the chem_species. prefix).
+  // 0 = linear uptake cap (transfer_rate*area*[A]), 1 = Monod cap
+  // (v_max*[A]/(K+[A])).
+  static int fba_uptake_is_monod;
+
+  // Linear-law membrane transfer rate (cm/s). Defaults to the ABC k1.
+  static Real fba_transfer_rate;
+
+  // Monod half-saturation concentration (mol/cm3) and maximum specific
+  // uptake (mmol/gDW/hr). Required when fba_uptake_is_monod = 1.
+  static Real fba_monod_K;
+  static Real fba_v_max;
+
+  // Cell dry-weight density (g/cm3) converting specific fluxes to moles.
+  static Real fba_gdw_density;
+
+  // Mass-balance ledger: write every fba_ledger_int steps (0 disables)
+  // to fba_ledger_file.
+  static int fba_ledger_int;
+  static std::string fba_ledger_file;
 
   static int p_num_reals;   // Total number of real values allocated in model
   static int p_num_ints;    // Total number of int values allocated in model

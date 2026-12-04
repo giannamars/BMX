@@ -127,9 +127,33 @@ chem_species.kbv = 4000.0
 # With 1, fungal particle plotfields cell_volume_growth_rate (FBA) and
 # abc_volume_growth_rate (ABC) are evaluated at the same last chemistry
 # substep in cm^3/s. Set to 0 for an independent ABC trajectory.
+# NOTE: with use_fba_growth = 1, FBA fully owns fungal metabolism: the LP's
+# signed glucose exchange couples to mesh species A in both directions
+# (uptake depletes it, secretion returns to it), the ABC exchange network
+# (k1/kr1, k3/kr3) and internal reaction (k2) are disabled for fungi, and
+# their internal concentrations stay frozen. The abc_volume_growth_rate
+# particle plotfield remains as a frozen-state diagnostic only.
 chem_species.use_fba_growth = 1
 chem_species.fba_debug = 1
 chem_species.fba_sbml_file = "MODEL1604280024.xml"
+
+# FBA-mesh glucose coupling (defaults shown; see bmx_chem.H):
+# uptake cap law: "linear" (fba_transfer_rate*area*[A]) or "monod"
+# (fba_v_max*[A]/(fba_monod_K+[A]), COMETS-style)
+chem_species.fba_uptake_law = linear
+#chem_species.fba_uptake_law = monod
+#chem_species.fba_monod_K = 2.0e-5
+#chem_species.fba_v_max = 0.11
+chem_species.fba_transfer_rate = 2.0e-5
+# Cell dry-weight density (g/cm3) converting specific fluxes to moles
+chem_species.fba_gdw_density = 1.0
+# Mass-balance ledger: write every fba_ledger_int steps (0 disables)
+chem_species.fba_ledger_int = 1
+chem_species.fba_ledger_file = "fba_mass_balance.csv"
+
+# Spatial exchange-rate plotfield: A_exchange_rate [mol/cm3/hr], signed
+# (negative = net uptake by cells, positive = net secretion)
+amr.plt_exch = 1
 
 chem_species.mass_transfer_A = 2.0e-5
 chem_species.mass_transfer_B = 2.0e-5

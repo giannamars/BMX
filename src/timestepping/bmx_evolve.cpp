@@ -6,6 +6,9 @@
 #include <bmx.H>
 #include <bmx_fluid_parms.H>
 #include <bmx_dem_parms.H>
+#ifdef NEW_CHEM
+#include <bmx_chem.H>
+#endif
 
 // This subroutine is the driver for time stepping the whole system
 // (fluid + particles )
@@ -122,6 +125,16 @@ bmx::Evolve (int nstep, Real & dt, Real & prev_dt, Real time, Real stop_time)
     ParallelDescriptor::ReduceRealMax(end_particles, ParallelDescriptor::IOProcessorNumber());
 
     ComputeAndPrintSums();
+
+#ifdef NEW_CHEM
+    // FBA mass-balance ledger row for the step that just completed. The
+    // accounting sums were collected during EvolveFluid (pre-DEM); the
+    // inventory reads the post-step X_k.
+    if (BMXChemistry::use_fba_growth && BMXChemistry::fba_ledger_int > 0 &&
+        (nstep+1) % BMXChemistry::fba_ledger_int == 0) {
+      WriteFbaMassBalance(nstep+1, time + dt);
+    }
+#endif
 
     if (ParallelDescriptor::IOProcessor()) {
       if(FLUID::solve)

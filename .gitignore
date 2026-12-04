@@ -1,0 +1,5 @@
+# Build directories
+build*/
+
+# AMReX crash backtraces
+Backtrace.*

@@ -155,6 +155,10 @@ bmx::EvolveFluid (int nstep,
     check_mesh_values();
     print_mesh(1);
 
+    // Limit FBA-driven glucose sinks to what each cell actually contains
+    // (no-op unless use_fba_growth); also collects mass-accounting sums.
+    bmx_limit_chem_rhs(dt);
+
     // Calculate the fraction of each grid cell not occupied by biological cells -- this
     //   1) defines vf_n using the current particle locations
     //   2) updates X_k on the grid to allow for the change in vf

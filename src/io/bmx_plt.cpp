@@ -34,12 +34,14 @@ bmx::InitIOPltData ()
         pp.query("plt_D",     plt_D_k   );
         pp.query("plt_vf",    plt_vf    );
         pp.query("plt_np",    plt_np    );
- 
+        pp.query("plt_exch",  plt_exch  );
+
         if( plt_X_k    == 1)  pltVarCount += FLUID::nchem_species;
         if( plt_grad_X == 1)  pltVarCount += AMREX_SPACEDIM * FLUID::nchem_species;
         if( plt_D_k    == 1)  pltVarCount += FLUID::nchem_species;
         if( plt_np     == 1)  pltVarCount += 1;
         if( plt_vf     == 1)  pltVarCount += 1;
+        if( plt_exch   == 1)  pltVarCount += 1;
     }
 }
 
@@ -92,6 +94,14 @@ bmx::WritePlotFile (std::string& plot_file, int nstep, Real time )
       if(plt_np == 1)
           pltFldNames.push_back("particle_count");
 
+      // Spatial exchange rate of species A (glucose), from the last
+      // (post-limiter) X_rhs deposition divided by the fluid volume of the
+      // cell and the step length [mol/cm3_fluid/hr]. Signed: negative = net
+      // uptake by cells, positive = net secretion by cells. Zero before the
+      // first chemistry step.
+      if(FLUID::solve_chem_species and plt_exch == 1)
+          pltFldNames.push_back("A_exchange_rate");
+
       // Gradient of species in fluid
       if(FLUID::solve_chem_species and plt_grad_X == 1)
       {
@@ -139,6 +149,33 @@ bmx::WritePlotFile (std::string& plot_file, int nstep, Real time )
              temp_dat.setVal(0);
              pc->Increment(temp_dat, lev);
              MultiFab::Copy(*mf[lev], temp_dat, 0, lc, 1, 0);
+             lc += 1;
+        }
+
+        if(FLUID::solve_chem_species and plt_exch == 1)
+        {
+             // A_exchange_rate = X_rhs(0) / (vf * grid_vol * dt), with dt the
+             // fixed time step EvolveFluid pins (fixed_dt). X_rhs holds the
+             // post-limiter deposition of the step just completed.
+             const Real l_grid_vol = (geom[lev].CellSize(0))*
+                                     (geom[lev].CellSize(1))*
+                                     (geom[lev].CellSize(2));
+             const Real l_dt = fixed_dt;
+             MultiFab temp_exch(grids[lev], dmap[lev], 1, 0);
+             temp_exch.setVal(0);
+             for (MFIter mfi(temp_exch, TilingIfNotGPU()); mfi.isValid(); ++mfi)
+             {
+                 Box const& bx = mfi.tilebox();
+                 Array4<Real      > const& exch_arr = temp_exch.array(mfi);
+                 Array4<Real const> const& rhs_arr  = m_leveldata[lev]->X_rhs->const_array(mfi);
+                 Array4<Real const> const& vf_arr   = m_leveldata[lev]->vf_n->const_array(mfi);
+                 ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
+                 {
+                     exch_arr(i,j,k,0) = rhs_arr(i,j,k,0) /
+                                         (vf_arr(i,j,k) * l_grid_vol * l_dt);
+                 });
+             }
+             MultiFab::Copy(*mf[lev], temp_exch, 0, lc, 1, 0);
              lc += 1;
         }
 
@@ -243,6 +280,13 @@ bmx::WritePlotFile (std::string& plot_file, int nstep, Real time )
             real_comp_names.push_back("fba_mu");
           } else if (i == realIdx::abc_dvdt) {
             real_comp_names.push_back("abc_volume_growth_rate");
+          } else if (i == realIdx::fba_dglucose) {
+            // Signed net moles removed from the medium this step
+            // (positive = FBA uptake, negative = FBA secretion)
+            real_comp_names.push_back("fba_glucose_exchange_moles");
+          } else if (i == realIdx::fba_glucose_exchange_flux) {
+            // Signed specific exchange in mmol/gDW/hr (positive = uptake)
+            real_comp_names.push_back("fba_glucose_exchange_flux");
           } else if (i == realIdx::first_data + NUM_CHEM_COMPONENTS) {
             real_comp_names.push_back("A_exchange_scratch");
           } else {

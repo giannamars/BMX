@@ -106,13 +106,28 @@ BMXParticleContainer::computeParticleVolume () const
     return r;
 }
 
-Real 
+Real
 BMXParticleContainer::computeParticleContent (int comp) const
 {
     auto r = amrex::ReduceSum(*this, [=]
        AMREX_GPU_HOST_DEVICE (const ParticleType& p) // noexcept -> amrex::Real
        {
            return (p.rdata(realIdx::vol) * p.rdata(comp));
+       });
+
+    ParallelDescriptor::ReduceRealSum(r);
+    return r;
+}
+
+Real
+BMXParticleContainer::computeParticleSum (int comp) const
+{
+    // Plain sum (no volume weighting) of one real component, e.g. the signed
+    // FBA glucose transfer in moles carried by each particle this step.
+    auto r = amrex::ReduceSum(*this, [=]
+       AMREX_GPU_HOST_DEVICE (const ParticleType& p) // noexcept -> amrex::Real
+       {
+           return p.rdata(comp);
        });
 
     ParallelDescriptor::ReduceRealSum(r);

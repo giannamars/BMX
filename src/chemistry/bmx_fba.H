@@ -16,7 +16,20 @@ namespace BMXFBA
     int cell_type, particle_id;
   };
 
-  Real compute_fba_growth_rate_hr(const ParticleInput& particle, Real time);
+  // Result of one per-particle FBA solve.
+  //   mu_hr: biomass objective value (1/hr) for the particle's LP.
+  //   glucose_exchange_mmol_gdw_hr: SIGNED specific glucose exchange with the
+  //     medium (mmol/gDW/hr). Positive = net uptake from the medium,
+  //     negative = net secretion back into the medium. This mirrors the LP
+  //     flux convention for exchange reactions written "met -->": negative
+  //     flux is uptake, positive is secretion, so the reported value is
+  //     -(LP flux).
+  struct FbaResult {
+    Real mu_hr;
+    Real glucose_exchange_mmol_gdw_hr;
+  };
+
+  FbaResult compute_fba_growth(const ParticleInput& particle, Real time);
 }
 
 #endif

@@ -110,6 +110,14 @@ class bmx : public AmrCore
     void bmx_calc_txfr_particle (Real time, Real dt);
     void bmx_calc_txfr_fluid    (Real time, Real dt);
 
+    //! Clamp X_rhs sinks so no cell loses more glucose (species A) than it
+    //! currently contains; only active with use_fba_growth. Also collects the
+    //! FBA mass-accounting sums used by the mass-balance ledger.
+    void bmx_limit_chem_rhs (Real dt);
+
+    //! Write one row of the FBA mass-balance ledger (rank 0 only).
+    void WriteFbaMassBalance (int nstep, Real time);
+
     void bmx_set_chem_species_bcs (Real time,
                                    Vector< MultiFab* > const& X_k,
                                    Vector< MultiFab* > const& D_k);
@@ -360,6 +368,21 @@ class bmx : public AmrCore
 
     Real sum_vol_orig;
 
+    // FBA mass-balance accounting (all in moles, updated per step):
+    // step/cumulative signed net FBA transfer carried by particles
+    // (positive = net uptake from the medium), and step/cumulative magnitude
+    // of the negative X_rhs deposits actually applied to the mesh (after the
+    // availability limiter, if it engaged). Cumulative counters are in-memory
+    // only (reset on restart); the per-step ledger columns allow post-hoc
+    // integration.
+    Real m_fba_step_uptake_mol = 0.0;
+    Real m_fba_cum_uptake_mol  = 0.0;
+    Real m_step_applied_sink_mol = 0.0;
+    Real m_cum_applied_sink_mol  = 0.0;
+
+    // True once the mass-balance ledger file has its header
+    bool m_fba_ledger_header_written = false;
+
     Real covered_val = 1.e40;
 
     // Last step at which we wrote a plotfile
@@ -371,6 +394,8 @@ class bmx : public AmrCore
     int plt_vf     = 1;
     int plt_np     = 1;
     int plt_grad_X = 0;
+    // Spatial exchange rate of species A (from the last X_rhs deposition)
+    int plt_exch   = 0;
 
     // Total number of variables to write in plot file
     int pltVarCount = 0;

@@ -1444,6 +1444,12 @@ void xferMeshToParticleAndUpdateChem(Real grid_vol, Real npart,
   Real k4, k5, k6, k7, kr4, kr5, kr6, kr7, kb, kbv;
   Real fluid_vol = grid_vol/npart;
   int cell_type =  cell_ipar[intIdx::cell_type];
+  // Under FBA ownership, the fungi-medium glucose exchange is handled by the
+  // host-computed LP transfer (fba_dglucose, applied once per step below);
+  // the ABC exchange network, the internal A<->B/C reaction, and the kg-driven
+  // B decay are disabled for these cells to avoid double-counting and to keep
+  // their internal state frozen (FBA is the sole metabolic law).
+  const bool fba_owns_fungi = use_fba_growth && (cell_type == cellType::FUNGI);
   bool is_tip = (cell_ipar[intIdx::position] == siteLocation::TIP);
   Real radius_max, length_max;
   cell_par[realIdx::abc_dvdt] = 0.0;
@@ -1595,6 +1601,14 @@ void xferMeshToParticleAndUpdateChem(Real grid_vol, Real npart,
   p_vals[13] = 0.0;
   p_vals[14] = 0.0;
 
+  // Apply the FBA glucose transfer once per step: fba_dglucose is the SIGNED
+  // net moles removed from the medium (positive = uptake, negative = LP
+  // secretion). p_vals[10..14] are the increments added back to the mesh
+  // (negative = sink), so uptake subtracts and secretion adds.
+  if (fba_owns_fungi) {
+    p_vals[10] -= cell_par[realIdx::fba_dglucose];
+  }
+
   Real new_cell_vol = cell_par[realIdx::vol];
   Real new_cell_area = cell_par[realIdx::area];
 #if 0
@@ -1617,11 +1631,21 @@ void xferMeshToParticleAndUpdateChem(Real grid_vol, Real npart,
     // ********************************************************************
     Real dA1, dB1, dC1, dD1, dE1;
     if (cell_type == cellType::FUNGI) {
-      dA1 = 0.5*dtp*new_cell_area*(k1*fA_tmp-kr1*cA);
-      dB1 = 0.0;
-      dC1 = 0.5*dtp*new_cell_area*(k3*fC_tmp-kr3*cC);
-      dD1 = 0.0;
-      dE1 = 0.0;
+      if (fba_owns_fungi) {
+        // FBA owns the fungi-medium exchange (applied once per step above);
+        // all ABC exchanges are disabled to avoid double-counting.
+        dA1 = 0.0;
+        dB1 = 0.0;
+        dC1 = 0.0;
+        dD1 = 0.0;
+        dE1 = 0.0;
+      } else {
+        dA1 = 0.5*dtp*new_cell_area*(k1*fA_tmp-kr1*cA);
+        dB1 = 0.0;
+        dC1 = 0.5*dtp*new_cell_area*(k3*fC_tmp-kr3*cC);
+        dD1 = 0.0;
+        dE1 = 0.0;
+      }
     } else {
       dA1 = 0.5*dtp*new_cell_area*(k6*fA_tmp-kr6*cA);
       dB1 = 0.0;
@@ -1808,11 +1832,21 @@ void xferMeshToParticleAndUpdateChem(Real grid_vol, Real npart,
     // ********************************************************************
     Real rA, rB, rC, rD, rE, rV;
     if (cell_type == cellType::FUNGI) {
-      rA = -k2*cA + kr2*cB*cC;
-      rB =  k2*cA - kr2*cB*cC;
-      rC =  k2*cA - kr2*cB*cC;
-      rD = 0.0;
-      rE = 0.0;
+      if (fba_owns_fungi) {
+        // FBA owns fungi metabolism: the internal A<->B/C reaction network is
+        // disabled and internal concentrations stay frozen (buffers only).
+        rA = 0.0;
+        rB = 0.0;
+        rC = 0.0;
+        rD = 0.0;
+        rE = 0.0;
+      } else {
+        rA = -k2*cA + kr2*cB*cC;
+        rB =  k2*cA - kr2*cB*cC;
+        rC =  k2*cA - kr2*cB*cC;
+        rD = 0.0;
+        rE = 0.0;
+      }
     } else {
       rA = k5*cC*cD - kr5*cE*cA;
       rB = 0.0;
@@ -1922,16 +1956,25 @@ void xferMeshToParticleAndUpdateChem(Real grid_vol, Real npart,
       rV = use_fba_growth
           ? (can_grow ? std::max(cell_par[realIdx::fba_mu], Real(0)) * orig_cell_vol / 3600.0 : 0.0)
           : abc_rate;
-      rB = -kg*cB;
-      dB3 = dtp*rB;
-      cB += dB3;
-      dV = dtp*rV;
-      if (cB < 0.0) {
-        cB -= dB3;
-        // Assume a shorter time step if cB goes to zero for a full time step
-        Real ttmp = -cB/rB;
-        dV = ttmp*rV;
-        cB = 0.0;
+      if (fba_owns_fungi) {
+        // FBA owns growth: keep internal B frozen. The kg-driven decay would
+        // drain the unused B pool and its cB<0 clamp would throttle the FBA
+        // growth rate dV on B availability, which must not happen.
+        rB = 0.0;
+        dB3 = 0.0;
+        dV = dtp*rV;
+      } else {
+        rB = -kg*cB;
+        dB3 = dtp*rB;
+        cB += dB3;
+        dV = dtp*rV;
+        if (cB < 0.0) {
+          cB -= dB3;
+          // Assume a shorter time step if cB goes to zero for a full time step
+          Real ttmp = -cB/rB;
+          dV = ttmp*rV;
+          cB = 0.0;
+        }
       }
     } else {
       rV =  kbv*cE*orig_cell_vol;
@@ -2067,11 +2110,22 @@ void xferMeshToParticleAndUpdateChem(Real grid_vol, Real npart,
     // ********************************************************************
     Real dA2, dB2, dC2, dD2, dE2;
     if (cell_type == cellType::FUNGI) {
-      dA2 = 0.5*dtp*new_cell_area*(k1*fA_tmp-kr1*cA);
-      dB2 = 0.0;
-      dC2 = 0.5*dtp*new_cell_area*(k3*fC_tmp-kr3*cC);
-      dD2 = 0.0;
-      dE2 = 0.0;
+      if (fba_owns_fungi) {
+        // Second exchange recomputed from live state: must also be gated under
+        // FBA ownership (it would otherwise deposit ABC moles on top of the
+        // FBA transfer).
+        dA2 = 0.0;
+        dB2 = 0.0;
+        dC2 = 0.0;
+        dD2 = 0.0;
+        dE2 = 0.0;
+      } else {
+        dA2 = 0.5*dtp*new_cell_area*(k1*fA_tmp-kr1*cA);
+        dB2 = 0.0;
+        dC2 = 0.5*dtp*new_cell_area*(k3*fC_tmp-kr3*cC);
+        dD2 = 0.0;
+        dE2 = 0.0;
+      }
     } else {
       dA2 = 0.5*dtp*new_cell_area*(k6*fA_tmp-kr6*cA);
       dB2 = 0.0;

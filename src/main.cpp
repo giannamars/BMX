@@ -311,6 +311,14 @@ int main (int argc, char* argv[])
 
         bmx.ComputeAndPrintSums();
 
+#ifdef NEW_CHEM
+        // Initial FBA mass-balance ledger row (also truncates the file; on
+        // restart the cumulative counters reset, consistent with the file).
+        if (BMXChemistry::use_fba_growth && BMXChemistry::fba_ledger_int > 0) {
+          bmx.WriteFbaMassBalance(nstep, time);
+        }
+#endif
+
         if ( !do_not_evolve)
         {
             while (finish == 0)

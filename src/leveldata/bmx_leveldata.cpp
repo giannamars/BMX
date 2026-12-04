@@ -22,6 +22,9 @@ LevelData::LevelData (BoxArray const& ba,
     X_k   = new MultiFab(ba, dmap, FLUID::nchem_species , nghost, MFInfo());
     X_ko  = new MultiFab(ba, dmap, FLUID::nchem_species , nghost, MFInfo());
     X_rhs = new MultiFab(ba, dmap, FLUID::nchem_species, nghost, MFInfo());
+    // Zero X_rhs so plots taken before the first deposition (e.g. the step-0
+    // plotfile) see a well-defined (zero) exchange-rate field.
+    X_rhs->setVal(0.0);
     D_k   = new MultiFab(ba, dmap, FLUID::nchem_species , nghost, MFInfo());
     vf_o  = new MultiFab(ba, dmap,                    1 , nghost, MFInfo());
     vf_n  = new MultiFab(ba, dmap,                    1 , nghost, MFInfo());

@@ -23,6 +23,10 @@
 #include <sbml/Species.h>
 #include <sbml/SpeciesReference.h>
 #include <sbml/Parameter.h>
+// Some libSBML builds export the classes into the global namespace, others
+// (e.g. the conda-forge build) keep them in libsbml; qualify them here so the
+// unqualified uses below work with both.
+using namespace libsbml;
 #endif
 
 #ifdef BMX_USE_ORTOOLS
@@ -81,20 +85,53 @@ namespace
                             const std::unordered_map<std::string, double>& flux_by_id);
   Real run_ortools_smoke_test();
 
+  // ---------------------------------------------------------------------
+  // KEGG exchange reaction -> BMX mesh species mapping. This table is the
+  // extension point for coupling additional metabolites (e.g. O2, CO2) or
+  // additional cell types: add rows mapping an exchange reaction to the
+  // mesh component index it depletes/replenishes. Currently only glucose
+  // (KEGG C00031) is coupled, mapped to mesh component 0 ("A").
+  // ---------------------------------------------------------------------
+  struct MeshExchangeSpec
+  {
+    const char* exchange_reaction;
+    int mesh_component;
+  };
+
+  static const std::vector<MeshExchangeSpec> mesh_exchange_map = {
+    {"R_Ex_C00031", 0},   // D-glucose -> species A
+  };
+
+  // ---------------------------------------------------------------------
+  // Uptake cap (mmol/gDW/hr) limiting how fast a particle may import
+  // glucose from the medium, given the local mesh concentration. Two
+  // runtime-selectable laws (chem_species.fba_uptake_law):
+  //   linear: transfer_rate [cm/s] * area [cm2] * [A] [mol/cm3]
+  //           -> mol/s -> mmol/hr / cell mass [gDW]
+  //   monod : v_max [mmol/gDW/hr] * C/(K + C), C = [A] [mol/cm3]
+  // Secretion is never capped (the LP's upper bound stays unlimited);
+  // only the uptake direction is kinetically limited, as in COMETS.
+  // ---------------------------------------------------------------------
   double
   specific_flux_cap_from_concentration(double concentration_mol_per_cm3,
                                        double cell_area_cm2,
                                        double cell_volume_cm3)
   {
-    constexpr double gdw_density_g_per_cm3 = 1.0;
     constexpr double seconds_per_hour = 3600.0;
     constexpr double mmol_per_mol = 1000.0;
 
     const double positive_concentration = std::max(concentration_mol_per_cm3, 0.0);
     const double positive_area = std::max(cell_area_cm2, 0.0);
     const double positive_volume = std::max(cell_volume_cm3, std::numeric_limits<double>::min());
-    const double cell_mass_gdw = positive_volume * gdw_density_g_per_cm3;
-    const double total_uptake_mol_per_s = BMXChemistry::instance()->getAExchangeRate() * positive_area * positive_concentration;
+    const double cell_mass_gdw = positive_volume * BMXChemistry::fba_gdw_density;
+
+    if (BMXChemistry::fba_uptake_is_monod) {
+      return BMXChemistry::fba_v_max * positive_concentration /
+             (BMXChemistry::fba_monod_K + positive_concentration);
+    }
+
+    const double total_uptake_mol_per_s =
+      BMXChemistry::fba_transfer_rate * positive_area * positive_concentration;
 
     return total_uptake_mol_per_s * seconds_per_hour * mmol_per_mol / cell_mass_gdw;
   }
@@ -519,14 +556,23 @@ sbml_model_path()
   return cache.model_path;
 }
 
-Real
-compute_fba_growth_rate_hr(const ParticleInput& particle, Real time)
+FbaResult
+compute_fba_growth(const ParticleInput& particle, Real time)
 {
 #ifndef BMX_USE_LIBSBML
-  return 0.0;
+  return {0.0, 0.0};
 #else
   if (!cache.ready) {
     amrex::Abort("FBA model cache is not initialized");
+  }
+
+  // Only fungi run FBA. Bacteria/yeast growth is driven by the ABC network
+  // (kbv path in the chemistry kernel), so solving their LP would be wasted
+  // work; their exchange with the medium goes through the k6/k7/k4 terms.
+  // To add FBA-driven cell types later, route by particle.cell_type here and
+  // extend mesh_exchange_map accordingly.
+  if (particle.cell_type != cellType::FUNGI) {
+    return {0.0, 0.0};
   }
 
 #ifdef BMX_USE_ORTOOLS
@@ -543,16 +589,20 @@ compute_fba_growth_rate_hr(const ParticleInput& particle, Real time)
     double lower_bound = std::isfinite(reaction.lower_bound) ? reaction.lower_bound : -infinity;
     const double upper_bound = std::isfinite(reaction.upper_bound) ? reaction.upper_bound : infinity;
 
-    if (reaction.id == "R_Ex_C00031" && particle.cell_type == cellType::FUNGI) {
-      lower_bound = std::max(lower_bound, -glucose_cap);
+    for (const auto& exchange_spec : mesh_exchange_map) {
+      if (reaction.id == exchange_spec.exchange_reaction) {
+        // Kinetically cap the uptake direction only (negative flux);
+        // secretion (positive flux) stays limited by the SBML upper bound.
+        lower_bound = std::max(lower_bound, -glucose_cap);
 
-      if (BMXChemistry::fba_debug) {
-        amrex::Print() << "FBA A/C check A_in=" << particle.a_in
-                       << " A_out=" << particle.a_out
-                       << " area=" << particle.area
-                       << " vol=" << particle.volume
-                       << " cap=" << glucose_cap
-                       << std::endl;
+        if (BMXChemistry::fba_debug) {
+          amrex::Print() << "FBA A/C check A_in=" << particle.a_in
+                         << " A_out=" << particle.a_out
+                         << " area=" << particle.area
+                         << " vol=" << particle.volume
+                         << " cap=" << glucose_cap
+                         << std::endl;
+        }
       }
     }
 
@@ -588,7 +638,9 @@ compute_fba_growth_rate_hr(const ParticleInput& particle, Real time)
   if (status != operations_research::MPSolver::OPTIMAL) {
     amrex::Print() << "FBA LP solve failed for model " << cache.model_path
                    << " status=" << status << std::endl;
-    return 0.0;
+    // A failed LP must not remove mass from the medium: report zero growth
+    // and zero exchange. The warning above surfaces persistent failures.
+    return {0.0, 0.0};
   }
 
   const double objective_value = objective->Value();
@@ -596,6 +648,28 @@ compute_fba_growth_rate_hr(const ParticleInput& particle, Real time)
   flux_by_id.reserve(cache.reactions.size());
   for (std::size_t reaction_index = 0; reaction_index < cache.reactions.size(); ++reaction_index) {
     flux_by_id.emplace(cache.reactions[reaction_index].id, flux_variables[reaction_index]->solution_value());
+  }
+
+  // Signed specific glucose exchange (mmol/gDW/hr): positive = net uptake
+  // from the medium, negative = net secretion back into the medium. The
+  // exchange reactions are written "met -->" so the LP flux sign is the
+  // opposite of the medium-side convention. No zero-clamp here: glucose
+  // secretion returns to the medium through the signed coupling.
+  double glucose_exchange = 0.0;
+  for (const auto& exchange_spec : mesh_exchange_map) {
+    if (exchange_spec.mesh_component == 0) {
+      const auto flux_it = flux_by_id.find(exchange_spec.exchange_reaction);
+      if (flux_it != flux_by_id.end()) {
+        glucose_exchange = -flux_it->second;
+      }
+    }
+  }
+
+  if (!std::isfinite(objective_value) || !std::isfinite(glucose_exchange)) {
+    amrex::Print() << "FBA LP returned non-finite values (mu=" << objective_value
+                   << " exchange=" << glucose_exchange << "); ignoring this solve"
+                   << std::endl;
+    return {0.0, 0.0};
   }
   if (BMXChemistry::fba_debug) {
     amrex::Print() << "FBA objective value=" << objective_value << std::endl;
@@ -626,7 +700,7 @@ compute_fba_growth_rate_hr(const ParticleInput& particle, Real time)
   append_fba_debug_row(time, particle.particle_id, particle.cell_type, particle.a_in, particle.a_out,
                        glucose_cap, objective_value, objective_value, flux_by_id);
 
-  return static_cast<Real>(objective_value);
+  return {static_cast<Real>(objective_value), static_cast<Real>(glucose_exchange)};
 #else
   amrex::Abort("BMX was built without OR-Tools support but use_fba_growth is enabled");
 #endif

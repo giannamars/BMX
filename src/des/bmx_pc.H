@@ -236,6 +236,9 @@ public:
 
     Real computeParticleContent (int comp) const;
 
+    //! Plain (unweighted) sum of a particle real component over all ranks.
+    Real computeParticleSum (int comp) const;
+
     void AllocData ();
 
     void PrintParticleCounts ();
