@@ -138,18 +138,29 @@ chem_species.fba_debug = 1
 chem_species.fba_sbml_file = "MODEL1604280024.xml"
 
 # FBA-mesh glucose coupling (defaults shown; see bmx_chem.H):
-# uptake cap law: "linear" (fba_transfer_rate*area*[A]) or "monod"
-# (fba_v_max*[A]/(fba_monod_K+[A]), COMETS-style)
-chem_species.fba_uptake_law = linear
+# uptake cap law: "linear" (fba_transfer_rate*area*[A]), "monod"
+# (fba_v_max*[A]/(fba_monod_K+[A]), COMETS-style), or "none"
+# (no kinetic cap; the LP's glucose bound is the SBML model's own native
+# bound, 1.0 mmol/gDW/hr for this model -- uptake emerges from the LP
+# optimum clamped by mesh availability)
+chem_species.fba_uptake_law = none
+#chem_species.fba_uptake_law = linear
+#chem_species.fba_transfer_rate = 2.0e-5
 #chem_species.fba_uptake_law = monod
 #chem_species.fba_monod_K = 2.0e-5
 #chem_species.fba_v_max = 0.11
-chem_species.fba_transfer_rate = 2.0e-5
 # Cell dry-weight density (g/cm3) converting specific fluxes to moles
 chem_species.fba_gdw_density = 1.0
 # Mass-balance ledger: write every fba_ledger_int steps (0 disables)
 chem_species.fba_ledger_int = 1
 chem_species.fba_ledger_file = "fba_mass_balance.csv"
+# Per-exchange-reaction flux ledger (long format; positive = net secretion
+# into the medium): write every fba_flux_int steps (0 disables)
+chem_species.fba_flux_int = 1
+chem_species.fba_flux_file = "fba_exchange_fluxes.csv"
+# Nominal medium volume (cm3); when > 0 a cumulative-concentration column
+# cum_uM [µM] is added to the flux ledger for exometabolomics comparison
+#chem_species.fba_medium_volume_cm3 = 1.0e6   # = 1 L
 
 # Spatial exchange-rate plotfield: A_exchange_rate [mol/cm3/hr], signed
 # (negative = net uptake by cells, positive = net secretion)

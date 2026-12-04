@@ -8,6 +8,7 @@
 #include <bmx_dem_parms.H>
 #ifdef NEW_CHEM
 #include <bmx_chem.H>
+#include <bmx_fba.H>
 #endif
 
 // This subroutine is the driver for time stepping the whole system
@@ -133,6 +134,13 @@ bmx::Evolve (int nstep, Real & dt, Real & prev_dt, Real time, Real stop_time)
     if (BMXChemistry::use_fba_growth && BMXChemistry::fba_ledger_int > 0 &&
         (nstep+1) % BMXChemistry::fba_ledger_int == 0) {
       WriteFbaMassBalance(nstep+1, time + dt);
+    }
+    // Per-exchange-reaction flux ledger for the step that just completed
+    // (long format, sparse; see bmx_fba.H). Must run on all ranks: the
+    // writer performs a collective reduction.
+    if (BMXChemistry::use_fba_growth && BMXChemistry::fba_flux_int > 0 &&
+        (nstep+1) % BMXChemistry::fba_flux_int == 0) {
+      BMXFBA::write_exchange_fluxes(nstep+1, time + dt);
     }
 #endif
 

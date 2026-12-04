@@ -3,3 +3,7 @@ build*/
 
 # AMReX crash backtraces
 Backtrace.*
+
+# Editor / build tooling artifacts
+.cache/
+compile_commands.json

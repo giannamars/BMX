@@ -428,7 +428,7 @@ bmx::bmx_calc_txfr_particle (Real time, Real dt)
           Gpu::HostVector<BMXFBA::FbaResult> host_results(np);
           Gpu::HostVector<Real> host_moles(np);
           for (int pid = 0; pid < np; ++pid) {
-            host_results[pid] = BMXFBA::compute_fba_growth(host_inputs[pid], time);
+            host_results[pid] = BMXFBA::compute_fba_growth(host_inputs[pid], time, dt);
             // Convert the signed specific exchange (mmol/gDW/hr, positive =
             // uptake) into SIGNED moles removed from the medium over this
             // step: mmol -> mol (1e-3), times cell dry mass (gDW), times

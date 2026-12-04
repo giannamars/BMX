@@ -1,10 +1,12 @@
 #include <bmx_fba.H>
 
 #include <AMReX.H>
+#include <AMReX_ParallelDescriptor.H>
 #include <AMReX_Print.H>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -62,6 +64,22 @@ namespace
 
   FbaCache cache;
 
+  // ---------------------------------------------------------------------
+  // Exchange-flux ledger state. s_exchange_indices/ids are built once at
+  // init (every reaction whose id starts with "R_Ex_" or "EX_"). Each
+  // successful per-particle LP adds its mass-weighted exchange moles into
+  // s_step_mol; write_exchange_fluxes MPI-reduces the vector, appends the
+  // sparse long-format rows, moves the totals into s_cum_mol and resets
+  // s_step_mol. Sign convention: positive = net secretion into the medium
+  // (LP flux sign for exchange reactions written "met -->").
+  // ---------------------------------------------------------------------
+  std::vector<int> s_exchange_indices;
+  std::vector<std::string> s_exchange_ids;
+  std::vector<Real> s_step_mol;
+  std::vector<Real> s_cum_mol;
+
+  void build_exchange_index();
+
   std::string xml_attribute(const std::string& line, const std::string& attribute);
   void parse_sbml_metadata(const std::string& path);
 #ifdef BMX_USE_LIBSBML
@@ -79,7 +97,7 @@ namespace
                             int cell_type,
                             double a_in,
                             double a_out,
-                            double glucose_cap,
+                            double uptake_limit,
                             double mu_hr,
                             double objective_value,
                             const std::unordered_map<std::string, double>& flux_by_id);
@@ -156,7 +174,7 @@ namespace
                        int cell_type,
                        double a_in,
                        double a_out,
-                       double glucose_cap,
+                       double uptake_limit,
                        double mu_hr,
                        double objective_value,
                        const std::unordered_map<std::string, double>& flux_by_id)
@@ -165,7 +183,12 @@ namespace
     static std::ofstream out;
 
     if (!out.is_open()) {
-      out.open("fba_tracking.csv", std::ios::out | std::ios::trunc);
+      // Per-rank file: this row is written by every rank that owns fungi
+      // particles, so a shared name would clobber across ranks.
+      char filename[64];
+      std::snprintf(filename, sizeof(filename), "fba_tracking.rank%05d.csv",
+                    amrex::ParallelDescriptor::MyProc());
+      out.open(filename, std::ios::out | std::ios::trunc);
     }
 
     if (!out.is_open()) {
@@ -173,7 +196,7 @@ namespace
     }
 
     if (!header_written) {
-      out << "time,particle_id,cell_type,a_in,a_out,glucose_cap,mu_hr,objective_value"
+      out << "time,particle_id,cell_type,a_in,a_out,uptake_limit,mu_hr,objective_value"
           << ",R_Ex_C00031,R_Ex_C00001,R_Ex_C00007,R_Ex_C00009,R_Ex_C00059,R_Ex_C01342,R_Ex_CHEBI29033"
           << '\n';
       header_written = true;
@@ -190,7 +213,7 @@ namespace
         << cell_type << ','
         << a_in << ','
         << a_out << ','
-        << glucose_cap << ','
+        << uptake_limit << ','
         << mu_hr << ','
         << objective_value << ','
         << flux_value("R_Ex_C00031") << ','
@@ -379,11 +402,17 @@ namespace
       double uptake_limit;
     };
 
-    // Default medium for the fungi FBA example.
-    // Edit this table if you want to remap BMX’s A/B/C/D/E/F species to
+    // Medium uptake limits (mmol/gDW/hr) for exchanges NOT coupled to the
+    // mesh. Glucose (R_Ex_C00031) is intentionally absent: its uptake bound
+    // is set dynamically per solve -- the kinetic law from local mesh [A]
+    // (chem_species.fba_uptake_law = linear/monod) or, with law = none, the
+    // SBML model's own native bound (R_Ex_C00031_lower_bound = -1.0).
+    // Secretion is never limited here (upper bounds untouched).
+    // Edit this table if you want to remap BMX's A/B/C/D/E/F species to
     // different KEGG exchange reactions or change the uptake limits.
+    // NOTE: entries whose limit is 1000.0 are no-ops for this SBML file
+    // (cobra_default_lb = -1000) and only document the intended medium.
     static constexpr ExchangeOverride exchange_overrides[] = {
-      {"R_Ex_C00031", 0.11},
       {"R_Ex_C00007", 1000.0},
       {"R_Ex_C01342", 1000.0},
       {"R_Ex_C00009", 1000.0},
@@ -447,6 +476,31 @@ namespace
                      << " upper=" << it->upper_bound
                      << std::endl;
     }
+  }
+
+  void
+  build_exchange_index()
+  {
+    s_exchange_indices.clear();
+    s_exchange_ids.clear();
+    s_step_mol.clear();
+    s_cum_mol.clear();
+
+    for (std::size_t i = 0; i < cache.reactions.size(); ++i) {
+      const std::string& id = cache.reactions[i].id;
+      // Same exchange-reaction naming rule as the fba_debug flux summary.
+      if (id.rfind("R_Ex_", 0) != 0 && id.rfind("EX_", 0) != 0) {
+        continue;
+      }
+      s_exchange_indices.push_back(static_cast<int>(i));
+      s_exchange_ids.push_back(id);
+    }
+
+    s_step_mol.assign(s_exchange_indices.size(), 0.0);
+    s_cum_mol.assign(s_exchange_indices.size(), 0.0);
+
+    amrex::Print() << "FBA exchange-flux ledger tracking "
+                   << s_exchange_indices.size() << " exchange reactions" << std::endl;
   }
 #endif
 
@@ -537,6 +591,7 @@ initialize_from_sbml(const std::string& sbml_file)
   }
 
   load_cache_from_model(document->getModel());
+  build_exchange_index();
   print_exchange_bounds();
 
 #ifdef BMX_USE_ORTOOLS
@@ -557,7 +612,7 @@ sbml_model_path()
 }
 
 FbaResult
-compute_fba_growth(const ParticleInput& particle, Real time)
+compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
 {
 #ifndef BMX_USE_LIBSBML
   return {0.0, 0.0};
@@ -583,7 +638,13 @@ compute_fba_growth(const ParticleInput& particle, Real time)
   const double infinity = solver.infinity();
   std::vector<operations_research::MPVariable*> flux_variables;
   flux_variables.reserve(cache.reactions.size());
-  const double glucose_cap = specific_flux_cap_from_concentration(particle.a_out, particle.area, particle.volume);
+  const double glucose_cap = BMXChemistry::fba_uptake_none
+    ? 0.0
+    : specific_flux_cap_from_concentration(particle.a_out, particle.area, particle.volume);
+  // Effective glucose uptake limit applied this solve (mmol/gDW/hr); used
+  // for the debug CSV's uptake_limit column. With the kinetic law it is
+  // min(native bound, kinetic cap); with law = none it is the native bound.
+  double glucose_uptake_limit = 0.0;
 
   for (const auto& reaction : cache.reactions) {
     double lower_bound = std::isfinite(reaction.lower_bound) ? reaction.lower_bound : -infinity;
@@ -593,14 +654,19 @@ compute_fba_growth(const ParticleInput& particle, Real time)
       if (reaction.id == exchange_spec.exchange_reaction) {
         // Kinetically cap the uptake direction only (negative flux);
         // secretion (positive flux) stays limited by the SBML upper bound.
-        lower_bound = std::max(lower_bound, -glucose_cap);
+        // With fba_uptake_law = none the cap is skipped entirely and the
+        // bound is the SBML model's own native lower bound.
+        if (!BMXChemistry::fba_uptake_none) {
+          lower_bound = std::max(lower_bound, -glucose_cap);
+        }
+        glucose_uptake_limit = -lower_bound;
 
         if (BMXChemistry::fba_debug) {
           amrex::Print() << "FBA A/C check A_in=" << particle.a_in
                          << " A_out=" << particle.a_out
                          << " area=" << particle.area
                          << " vol=" << particle.volume
-                         << " cap=" << glucose_cap
+                         << " cap=" << glucose_uptake_limit
                          << std::endl;
         }
       }
@@ -671,6 +737,24 @@ compute_fba_growth(const ParticleInput& particle, Real time)
                    << std::endl;
     return {0.0, 0.0};
   }
+
+  // Exchange-flux ledger: accumulate this particle's mass-weighted moles
+  // exchanged with the medium, per exchange reaction. LP flux sign is kept
+  // (positive = net secretion into the medium, negative = net uptake).
+  // Threshold mirrors the debug summary; per-solve contributions below it
+  // are numerical dust.
+  const double mass_gdw = particle.volume * BMXChemistry::fba_gdw_density;
+  const double step_hours = dt / Real(3600.0);
+  if (mass_gdw > 0.0) {
+    for (std::size_t k = 0; k < s_exchange_indices.size(); ++k) {
+      const double flux_value = flux_variables[s_exchange_indices[k]]->solution_value();
+      if (std::abs(flux_value) < 1.0e-12) {
+        continue;
+      }
+      s_step_mol[k] += flux_value * 1.0e-3 * mass_gdw * step_hours;
+    }
+  }
+
   if (BMXChemistry::fba_debug) {
     amrex::Print() << "FBA objective value=" << objective_value << std::endl;
     amrex::Print() << "FBA exchange flux summary:";
@@ -697,13 +781,80 @@ compute_fba_growth(const ParticleInput& particle, Real time)
     }
   }
 
-  append_fba_debug_row(time, particle.particle_id, particle.cell_type, particle.a_in, particle.a_out,
-                       glucose_cap, objective_value, objective_value, flux_by_id);
+  if (BMXChemistry::fba_debug) {
+    append_fba_debug_row(time, particle.particle_id, particle.cell_type, particle.a_in, particle.a_out,
+                         glucose_uptake_limit, objective_value, objective_value, flux_by_id);
+  }
 
   return {static_cast<Real>(objective_value), static_cast<Real>(glucose_exchange)};
 #else
   amrex::Abort("BMX was built without OR-Tools support but use_fba_growth is enabled");
 #endif
 #endif
+}
+
+void
+write_exchange_fluxes(int nstep, Real time)
+{
+  if (s_exchange_ids.empty()) {
+    return;
+  }
+
+  const int n = static_cast<int>(s_exchange_ids.size());
+
+  // Collective: sum every rank's particle contributions (mirrors the
+  // mass-balance ledger's volWgtSum pattern). The result is only valid on
+  // the IO processor.
+  amrex::ParallelDescriptor::ReduceRealSum(s_step_mol.data(), n,
+                                           amrex::ParallelDescriptor::IOProcessorNumber());
+
+  if (amrex::ParallelDescriptor::IOProcessor()) {
+    static bool header_written = false;
+    const bool with_conc = BMXChemistry::fba_medium_volume_cm3 > 0.0;
+    std::ofstream out(BMXChemistry::fba_flux_file,
+                      std::ios::out | (header_written ? std::ios::app : std::ios::trunc));
+    if (!out.is_open()) {
+      amrex::Warning("Failed to open FBA exchange-flux ledger file: " +
+                     BMXChemistry::fba_flux_file);
+    } else {
+      if (!header_written) {
+        out << "# FBA exchange-flux ledger: particle-summed net moles exchanged"
+               " with the medium per exchange reaction.\n"
+               "# Sign convention: positive = net secretion into the medium,"
+               " negative = net uptake.\n"
+               "# time in hr; step_mol/cum_mol in mol; cum_uM (if present) ="
+               " cum_mol / fba_medium_volume_cm3 * 1e9.\n";
+        out << "time,step,reaction_id,step_mol,cum_mol";
+        if (with_conc) {
+          out << ",cum_uM";
+        }
+        out << '\n';
+        header_written = true;
+      }
+
+      // Values below this are per-solve numerical dust (real exchanges are
+      // ~1e-17 mol per particle-step and up); thresholding before the
+      // cumulative update keeps cum_mol == sum of written rows.
+      constexpr double flux_row_eps = 1.0e-24;
+
+      out << std::setprecision(12);
+      for (int k = 0; k < n; ++k) {
+        const double step_mol = std::abs(s_step_mol[k]) < flux_row_eps ? 0.0 : s_step_mol[k];
+        s_cum_mol[k] += step_mol;
+        if (step_mol == 0.0) {
+          continue;
+        }
+        out << time << ',' << nstep << ',' << s_exchange_ids[k] << ','
+            << step_mol << ',' << s_cum_mol[k];
+        if (with_conc) {
+          out << ',' << s_cum_mol[k] / BMXChemistry::fba_medium_volume_cm3 * 1.0e9;
+        }
+        out << '\n';
+      }
+    }
+  }
+
+  // Reset the per-step accumulator on all ranks.
+  std::fill(s_step_mol.begin(), s_step_mol.end(), 0.0);
 }
 }

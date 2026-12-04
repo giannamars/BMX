@@ -255,6 +255,11 @@ class BMXChemistry
   // (v_max*[A]/(K+[A])).
   static int fba_uptake_is_monod;
 
+  // If true, no kinetic uptake cap at all: the LP glucose uptake bound is
+  // the SBML model's own native bound (uptake "emerges" from the LP optimum
+  // clamped by mesh availability).
+  static bool fba_uptake_none;
+
   // Linear-law membrane transfer rate (cm/s). Defaults to the ABC k1.
   static Real fba_transfer_rate;
 
@@ -270,6 +275,16 @@ class BMXChemistry
   // to fba_ledger_file.
   static int fba_ledger_int;
   static std::string fba_ledger_file;
+
+  // Per-exchange-reaction flux ledger: write every fba_flux_int steps
+  // (0 disables) to fba_flux_file. Rows are the particle-summed net moles
+  // exchanged with the medium per reaction (positive = net secretion).
+  // When fba_medium_volume_cm3 > 0, a cumulative-concentration column
+  // (µM = cum_mol / volume * 1e9) is appended for direct comparison with
+  // batch-culture exometabolomics data.
+  static int fba_flux_int;
+  static std::string fba_flux_file;
+  static Real fba_medium_volume_cm3;
 
   static int p_num_reals;   // Total number of real values allocated in model
   static int p_num_ints;    // Total number of int values allocated in model

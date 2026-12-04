@@ -29,7 +29,17 @@ namespace BMXFBA
     Real glucose_exchange_mmol_gdw_hr;
   };
 
-  FbaResult compute_fba_growth(const ParticleInput& particle, Real time);
+  FbaResult compute_fba_growth(const ParticleInput& particle, Real time, Real dt);
+
+  // Write one long-format row per exchange reaction with nonzero net
+  // exchange this interval to BMXChemistry::fba_flux_file:
+  //   time,step,reaction_id,step_mol,cum_mol[,cum_uM]
+  // step_mol/cum_mol are particle-summed signed moles exchanged with the
+  // medium (positive = net secretion into the medium, negative = net
+  // uptake). cum_uM is appended only when chem_species.fba_medium_volume_cm3
+  // > 0 (nominal medium volume in cm3; 1 mol/cm3 = 1e9 µM). Must be called
+  // by all ranks (collective reduction); only the IOProcessor writes.
+  void write_exchange_fluxes(int nstep, Real time);
 }
 
 #endif

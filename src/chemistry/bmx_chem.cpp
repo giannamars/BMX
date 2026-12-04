@@ -37,12 +37,16 @@ amrex::Real BMXChemistry::length_max = 0.0;
 bool BMXChemistry::use_fba_growth = false;
 bool BMXChemistry::fba_debug = false;
 int BMXChemistry::fba_uptake_is_monod = 0;
+bool BMXChemistry::fba_uptake_none = false;
 amrex::Real BMXChemistry::fba_transfer_rate = 0.0;
 amrex::Real BMXChemistry::fba_monod_K = 0.0;
 amrex::Real BMXChemistry::fba_v_max = 0.0;
 amrex::Real BMXChemistry::fba_gdw_density = 1.0;
 int BMXChemistry::fba_ledger_int = 1;
 std::string BMXChemistry::fba_ledger_file = "fba_mass_balance.csv";
+int BMXChemistry::fba_flux_int = 1;
+std::string BMXChemistry::fba_flux_file = "fba_exchange_fluxes.csv";
+amrex::Real BMXChemistry::fba_medium_volume_cm3 = 0.0;
 amrex::Real BMXChemistry::p_overlap = 0.0;
 amrex::Real BMXChemistry::fusion_prob= 0.0;
 amrex::Real BMXChemistry::scale_inc= 0.001;
@@ -141,12 +145,17 @@ void BMXChemistry::setParams(const char* /*file*/)
   // FBA-mesh coupling parameters. Only meaningful when use_fba_growth = 1.
   std::string fba_uptake_law = "linear";
   pp.query("fba_uptake_law", fba_uptake_law);
+  fba_uptake_none = false;
   if (fba_uptake_law == "linear") {
     fba_uptake_is_monod = 0;
   } else if (fba_uptake_law == "monod") {
     fba_uptake_is_monod = 1;
+  } else if (fba_uptake_law == "none") {
+    // No kinetic cap: the LP glucose uptake bound is the SBML model's own
+    // native bound; uptake emerges from the LP optimum and mesh availability.
+    fba_uptake_none = true;
   } else {
-    amrex::Abort("chem_species.fba_uptake_law must be \"linear\" or \"monod\"");
+    amrex::Abort("chem_species.fba_uptake_law must be \"linear\", \"monod\", or \"none\"");
   }
 
   // Linear law: membrane transfer rate in cm/s; default to the ABC k1 so the
@@ -178,6 +187,16 @@ void BMXChemistry::setParams(const char* /*file*/)
   pp.query("fba_ledger_int", fba_ledger_int);
   fba_ledger_file = "fba_mass_balance.csv";
   pp.query("fba_ledger_file", fba_ledger_file);
+
+  // Per-exchange-reaction flux ledger (cadence in steps; 0 disables) and
+  // output path. fba_medium_volume_cm3 > 0 adds a cumulative-concentration
+  // column in µM (nominal medium volume, cm3) for exometabolomics comparison.
+  fba_flux_int = 1;
+  pp.query("fba_flux_int", fba_flux_int);
+  fba_flux_file = "fba_exchange_fluxes.csv";
+  pp.query("fba_flux_file", fba_flux_file);
+  fba_medium_volume_cm3 = 0.0;
+  pp.query("fba_medium_volume_cm3", fba_medium_volume_cm3);
 
   if (use_fba_growth) {
     BMXFBA::initialize_from_sbml(fba_sbml_file);
