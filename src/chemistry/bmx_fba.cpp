@@ -81,6 +81,11 @@ namespace
   std::vector<std::string> s_exchange_ids;
   std::vector<Real> s_step_mol;
   std::vector<Real> s_cum_mol;
+  // Index into cache.reactions of the mesh-coupled glucose exchange
+  // reaction (the mesh_exchange_map entry with mesh_component == 0); -1
+  // until built. Lets compute_fba_growth form the effective glucose uptake
+  // bound (the LP solve-cache key) without constructing an MPSolver.
+  int s_glucose_exchange_index = -1;
 
   void build_exchange_index();
 
@@ -503,6 +508,18 @@ namespace
     s_step_mol.assign(s_exchange_indices.size(), 0.0);
     s_cum_mol.assign(s_exchange_indices.size(), 0.0);
 
+    // Locate the mesh-coupled glucose exchange reaction (the solve-cache
+    // key source in compute_fba_growth).
+    s_glucose_exchange_index = -1;
+    for (std::size_t i = 0; i < cache.reactions.size(); ++i) {
+      for (const auto& exchange_spec : mesh_exchange_map) {
+        if (exchange_spec.mesh_component == 0 &&
+            cache.reactions[i].id == exchange_spec.exchange_reaction) {
+          s_glucose_exchange_index = static_cast<int>(i);
+        }
+      }
+    }
+
     amrex::Print() << "FBA exchange-flux ledger tracking "
                    << s_exchange_indices.size() << " exchange reactions" << std::endl;
   }
@@ -553,6 +570,31 @@ namespace
                    << objective_value << std::endl;
     amrex::Print() << "==================================================" << std::endl;
     return objective_value;
+  }
+#endif
+
+#ifdef BMX_USE_ORTOOLS
+  // Exchange-flux ledger accumulation shared by the fresh-solve and
+  // cached-solve paths of compute_fba_growth: add this particle's
+  // mass-weighted exchange moles, with exchange_fluxes aligned to
+  // s_exchange_ids. LP flux sign is kept (positive = net secretion into
+  // the medium, negative = net uptake); the threshold mirrors the debug
+  // summary (contributions below it are numerical dust).
+  void
+  accumulate_exchange_ledger(const std::vector<double>& exchange_fluxes,
+                             Real particle_volume, Real dt)
+  {
+    const double mass_gdw = particle_volume * BMXChemistry::fba_gdw_density;
+    const double step_hours = dt / Real(3600.0);
+    if (mass_gdw > 0.0) {
+      for (std::size_t k = 0; k < exchange_fluxes.size(); ++k) {
+        const double flux_value = exchange_fluxes[k];
+        if (std::abs(flux_value) < 1.0e-12) {
+          continue;
+        }
+        s_step_mol[k] += flux_value * 1.0e-3 * mass_gdw * step_hours;
+      }
+    }
   }
 #endif
 }
@@ -635,6 +677,66 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
   }
 
 #ifdef BMX_USE_ORTOOLS
+  // -------------------------------------------------------------------
+  // LP solve cache, keyed on the effective glucose uptake bound. The
+  // LP's only mesh-dependent input is the glucose exchange lower bound:
+  // every other bound, the stoichiometry and the objective come from the
+  // immutable SBML cache. With fba_uptake_law = none that bound is the
+  // SBML native one and never changes, so without this cache the
+  // identical LP would be rebuilt and cold-solved for every particle at
+  // every step. With the kinetic laws (linear/monod) the cached solution
+  // is reused only when the freshly computed effective bound is
+  // bit-identical to the cached one: an exact dedup, never an
+  // approximation. Per-call accounting (exchange-flux ledger and debug
+  // CSV row) still runs on every call below.
+  // -------------------------------------------------------------------
+  static bool s_cached_solve_valid = false;
+  static double s_cached_uptake_limit = 0.0;
+  static double s_cached_objective = 0.0;
+  static double s_cached_glucose_exchange = 0.0;
+  static std::unordered_map<std::string, double> s_cached_flux_by_id;
+  static std::vector<double> s_cached_exchange_fluxes;  // s_exchange_ids order
+
+  const double glucose_cap = BMXChemistry::fba_uptake_none
+    ? 0.0
+    : specific_flux_cap_from_concentration(particle.a_out, particle.area, particle.volume);
+  // Effective glucose uptake limit applied this solve (mmol/gDW/hr); used
+  // as the cache key and for the debug CSV's uptake_limit column. With the
+  // kinetic law it is min(native bound, kinetic cap); with law = none it
+  // is the native bound. Identical to -max(lower_bound, -cap) as applied
+  // to the LP variable below.
+  double glucose_uptake_limit = 0.0;
+  bool limit_known = false;
+  if (s_glucose_exchange_index >= 0 &&
+      std::isfinite(cache.reactions[s_glucose_exchange_index].lower_bound)) {
+    glucose_uptake_limit = -cache.reactions[s_glucose_exchange_index].lower_bound;
+    if (!BMXChemistry::fba_uptake_none) {
+      glucose_uptake_limit = std::min(glucose_uptake_limit, glucose_cap);
+    }
+    limit_known = true;
+  }
+
+  if (limit_known && s_cached_solve_valid &&
+      glucose_uptake_limit == s_cached_uptake_limit) {
+    if (BMXChemistry::fba_debug) {
+      amrex::Print() << "FBA A/C check (cached solve) A_in=" << particle.a_in
+                     << " A_out=" << particle.a_out
+                     << " area=" << particle.area
+                     << " vol=" << particle.volume
+                     << " cap=" << glucose_uptake_limit
+                     << std::endl;
+    }
+    accumulate_exchange_ledger(s_cached_exchange_fluxes, particle.volume, dt);
+    if (BMXChemistry::fba_debug) {
+      append_fba_debug_row(time, particle.particle_id, particle.cell_type,
+                           particle.a_in, particle.a_out, glucose_uptake_limit,
+                           s_cached_objective, s_cached_objective,
+                           s_cached_flux_by_id);
+    }
+    return {static_cast<Real>(s_cached_objective),
+            static_cast<Real>(s_cached_glucose_exchange)};
+  }
+
   operations_research::MPSolver solver(
     "bmx_fba_growth_lp",
     operations_research::MPSolver::GLOP_LINEAR_PROGRAMMING);
@@ -642,13 +744,6 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
   const double infinity = solver.infinity();
   std::vector<operations_research::MPVariable*> flux_variables;
   flux_variables.reserve(cache.reactions.size());
-  const double glucose_cap = BMXChemistry::fba_uptake_none
-    ? 0.0
-    : specific_flux_cap_from_concentration(particle.a_out, particle.area, particle.volume);
-  // Effective glucose uptake limit applied this solve (mmol/gDW/hr); used
-  // for the debug CSV's uptake_limit column. With the kinetic law it is
-  // min(native bound, kinetic cap); with law = none it is the native bound.
-  double glucose_uptake_limit = 0.0;
 
   for (const auto& reaction : cache.reactions) {
     double lower_bound = std::isfinite(reaction.lower_bound) ? reaction.lower_bound : -infinity;
@@ -659,11 +754,12 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
         // Kinetically cap the uptake direction only (negative flux);
         // secretion (positive flux) stays limited by the SBML upper bound.
         // With fba_uptake_law = none the cap is skipped entirely and the
-        // bound is the SBML model's own native lower bound.
+        // bound is the SBML model's own native lower bound. The effective
+        // limit (glucose_uptake_limit) was precomputed above as the cache
+        // key: min(native bound, kinetic cap) == -max(lower_bound, -cap).
         if (!BMXChemistry::fba_uptake_none) {
           lower_bound = std::max(lower_bound, -glucose_cap);
         }
-        glucose_uptake_limit = -lower_bound;
 
         if (BMXChemistry::fba_debug) {
           amrex::Print() << "FBA A/C check A_in=" << particle.a_in
@@ -742,22 +838,27 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
     return {0.0, 0.0};
   }
 
-  // Exchange-flux ledger: accumulate this particle's mass-weighted moles
-  // exchanged with the medium, per exchange reaction. LP flux sign is kept
-  // (positive = net secretion into the medium, negative = net uptake).
-  // Threshold mirrors the debug summary; per-solve contributions below it
-  // are numerical dust.
-  const double mass_gdw = particle.volume * BMXChemistry::fba_gdw_density;
-  const double step_hours = dt / Real(3600.0);
-  if (mass_gdw > 0.0) {
-    for (std::size_t k = 0; k < s_exchange_indices.size(); ++k) {
-      const double flux_value = flux_variables[s_exchange_indices[k]]->solution_value();
-      if (std::abs(flux_value) < 1.0e-12) {
-        continue;
-      }
-      s_step_mol[k] += flux_value * 1.0e-3 * mass_gdw * step_hours;
-    }
+  // Store the solve in the cache (dense exchange-flux vector in
+  // s_exchange_ids order for the ledger, full flux map for the debug CSV)
+  // before accumulating this call's ledger row. Only OPTIMAL finite solves
+  // reach this point, and the cache is only keyed when the effective
+  // glucose bound was determinable.
+  s_cached_exchange_fluxes.assign(s_exchange_ids.size(), 0.0);
+  for (std::size_t k = 0; k < s_exchange_indices.size(); ++k) {
+    s_cached_exchange_fluxes[k] = flux_variables[s_exchange_indices[k]]->solution_value();
   }
+  if (limit_known) {
+    s_cached_uptake_limit = glucose_uptake_limit;
+    s_cached_objective = objective_value;
+    s_cached_glucose_exchange = glucose_exchange;
+    s_cached_flux_by_id = flux_by_id;
+    s_cached_solve_valid = true;
+  }
+
+  // Exchange-flux ledger: accumulate this particle's mass-weighted moles
+  // exchanged with the medium, per exchange reaction (shared with the
+  // cache-hit path above).
+  accumulate_exchange_ledger(s_cached_exchange_fluxes, particle.volume, dt);
 
   if (BMXChemistry::fba_debug) {
     amrex::Print() << "FBA objective value=" << objective_value << std::endl;
