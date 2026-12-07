@@ -1,0 +1,279 @@
+# NH4+-active diagnostics (shakedown) configuration.
+# Derived from input_fungi_fba; differences:
+#   * mesh slot 4 relabeled F -> N, with NH4 diffusion and a seeded
+#     concentration (the template keeps the slot inert at 0)
+#   * fba_nh4_uptake_law = linear (rate 2.0e-5): NH4 uptake capped at
+#     fba_nh4_transfer_rate*area*[N] and coupled to mesh slot 4
+#   * bmx.stop_time = 7200 s: 2 h simulated shakedown (~29k steps at
+#     fixed_dt = 0.25 s) -- enough for the depletion halo to form and
+#     the ledger identity to be checked over thousands of steps
+#   * amr.plot_int = 400, amr.check_int = 10000
+# Everything else (geometry, glucose coupling = none at bound 1.665,
+# DEM, solver settings) is identical to the template. Cluster workflow:
+# lawrencium_nh4.sbatch.
+#_______________________________________________________________________
+
+# Miscellaneous parameters
+#_______________________________________________________________________
+
+# Random number seed
+bmx.seed = 43343 #21893
+
+#_______________________________________________________________________
+# Solver settings
+
+amrex.fpe_trap_invalid = 1
+
+#! Fluid solver
+#!-----------------------------------------------------------//
+
+bmx.fixed_dt = 0.25
+
+# 2 h simulated (BMX time is seconds). max_step is the absolute safety
+# bound: 30000 * 0.25 s = 7500 s > stop_time, so stop_time binds first.
+bmx.stop_time = 7200.0
+bmx.max_step = 30000
+
+dem.solve = bacteria
+bmx.particle_init_type = "AsciiFile"
+
+bmx.verbose = 0
+
+#
+#_______________________________________________________________________
+# Deposition scheme
+bmx.cnc_deposition_scheme = one_to_one # trilinear # one_to_one
+bmx.vf_deposition_scheme = one_to_one # trilinear # one_to_one
+
+#_______________________________________________________________________
+# Geometry / grids / tiles
+
+# Maximum level in hierarchy
+amr.max_level = 1
+
+geometry.coord_sys   = 0                       # 0: Cartesian
+geometry.is_periodic = 1       1       0       # Is periodic in each direction?
+geometry.prob_lo     = 0.      0.      0.      # lo corner of physical domain
+geometry.prob_hi     = 0.2000  0.2000  0.1000     # hi corner of physical domain
+
+# Number of grid cells in each direction at the coarsest level
+amr.n_cell =  16  16  8
+
+bmx.tag_region    = true
+bmx.tag_region_lo = 0. 0. 0.0500
+bmx.tag_region_hi = 0.2000 0.2000 0.0875
+
+# Don't put any buffer region around the tagged cells
+amr.n_error_buf = 2
+
+# Just require grid to be coarsenable by 2
+amr.blocking_factor = 2
+
+#! Grids
+#!-----------------------------------------------------------//
+# Maximum allowable size of each fluid subdomain in the problem domain;
+
+# Fluid
+amr.max_grid_size_x = 64
+amr.max_grid_size_y = 64
+amr.max_grid_size_z = 64
+
+#! Tiles
+#!-----------------------------------------------------------//
+
+# Fluid: Maximum tile size within each grid
+fabarray.mfiter_tile_size = 1024 1024 1024
+
+# Particles: Maximum particle tile size
+particles.input_file = "../fungi/fungi_init_cfg.dat"
+particles.tile_size = 1024 1024 1024
+
+#_______________________________________________________________________
+# Particle load balancing
+#bmx.load_balance_type = "KnapSack"
+
+amr.dual_grid          = 0
+amr.regrid_int         = -1
+
+#! KnapSack settings
+#!-----------------------------------------------------------//
+
+#_______________________________________________________________________
+# IO / Checkpointing
+
+amr.par_ascii_int  = -1
+amr.par_ascii_file ="vis"
+
+# Diagnostics cadence: every 400 steps = 100 s simulated -> 72 plotfiles
+# over the 2 h shakedown (smooth Amrvis movie of the metabolite fields)
+amr.plot_int       = 400
+amr.plot_file      ="plt"
+
+# Restart insurance: checkpoint every 10000 steps (~42 min simulated,
+# ~5 checkpoints over the shakedown). NOTE: checkpoints written by
+# pre-NH4 builds are not restartable with this one (particle reals 45->47).
+amr.check_int      = 10000
+amr.check_file     ="chk"
+
+#! Fluid model settings
+#
+# Mesh species slots: A = glucose (FBA-coupled), B/C/D = ABC-network
+# species, and the last slot. The last slot is FBA-coupled as NH4+ ("N";
+# KEGG C01342) when chem_species.fba_nh4_uptake_law = linear (see the
+# coupling block below); with the default law "none" it stays an inert
+# tracer (this input keeps it at diffusion 0 / concentration 0). To run
+# NH4, relabel it "N", give it a diffusion coefficient (~2e-5 cm2/s for
+# NH4+ in water) and a seeded init concentration, e.g.
+#   fluid.chem_species      = A B C D N
+#   fluid.chem_species_diff = 6.0e-10 0.0 6.0e-10 6.0e-10 2.0e-5
+#   fluid.init_conc_species = 2.0e-5 0.0 2.0e-6 2.0e-5 2.0e-5
+# (the bacterial E-path increment shares the slot's particle position but
+# is identically zero for both cell types, so the slot is free; NOTE the
+# bacterial E-path itself is incompatible with an NH4-coupled slot until
+# bacteria return to the model).
+fluid.solve = fluid
+# NH4 recipe applied (slot 4 relabeled F -> N, see the slot note above):
+# D_NH4 = 2.0e-5 cm2/s in water, seeded at 2.0e-5 like the other metabolites
+fluid.chem_species      = A B C D N
+fluid.chem_species_diff = 6.0e-10 0.0 6.0e-10 6.0e-10 2.0e-5
+fluid.init_conc_species = 2.0e-5 0.0 2.0e-6 2.0e-5 2.0e-5
+fluid.surface_location = 0.0750
+#_______________________________________________________________________
+# Reaction model parameters
+#
+chem_species.max_vol = 1.0e-12
+chem_species.seg_split_length = 30.0e-4
+chem_species.max_seg_length = 35.0e-4
+chem_species.max_seg_radius = 2.5e-4
+chem_species.k1 = 2.0e-5
+chem_species.kr1 = 2.0e-5
+chem_species.k2 = 4.0
+chem_species.kr2 = 0.0006
+chem_species.k3 = 2.0e-5
+chem_species.kr3 = 2.0e-5
+chem_species.k4 = 2.0e-5
+chem_species.kr4 = 2.0e-5
+chem_species.k5 = 6000.0
+chem_species.kr5 = 60.0
+chem_species.k6 = 2.0e-5
+chem_species.kr6 = 2.0e-5
+chem_species.k7 = 2.0e-5
+chem_species.kr7 = 2.0e-5
+chem_species.kg = 4.0
+chem_species.kv = 40000.0
+chem_species.kb = 4.0
+chem_species.kbv = 4000.0
+# With 1, fungal particle plotfields cell_volume_growth_rate (FBA) and
+# abc_volume_growth_rate (ABC) are evaluated at the same last chemistry
+# substep in cm^3/s. Set to 0 for an independent ABC trajectory.
+# NOTE: with use_fba_growth = 1, FBA fully owns fungal metabolism: the LP's
+# signed glucose exchange couples to mesh species A in both directions
+# (uptake depletes it, secretion returns to it), the ABC exchange network
+# (k1/kr1, k3/kr3) and internal reaction (k2) are disabled for fungi, and
+# their internal concentrations stay frozen. The abc_volume_growth_rate
+# particle plotfield remains as a frozen-state diagnostic only.
+chem_species.use_fba_growth = 1
+# Per-particle FBA tracking CSV + per-call A/C stdout (set 1 only for short
+# debug runs; at colony scale it writes ~N_particles rows per step)
+chem_species.fba_debug = 0
+chem_species.fba_sbml_file = "MODEL1604280024.xml"
+
+# FBA-mesh glucose coupling (defaults shown; see bmx_chem.H):
+# uptake cap law: "linear" (fba_transfer_rate*area*[A]), "monod"
+# (fba_v_max*[A]/(fba_monod_K+[A]), COMETS-style), or "none"
+# (no kinetic cap; the LP's glucose bound is the SBML model's own native
+# bound, 1.0 mmol/gDW/hr for this model -- uptake emerges from the LP
+# optimum clamped by mesh availability)
+chem_species.fba_uptake_law = none
+#chem_species.fba_uptake_law = linear
+#chem_species.fba_transfer_rate = 2.0e-5
+#chem_species.fba_uptake_law = monod
+#chem_species.fba_monod_K = 2.0e-5
+#chem_species.fba_v_max = 0.11
+# Glucose uptake bound override (mmol/gDW/hr; negative = SBML native 1.0).
+# Literature q_glc ~ 0.3 g glucose gCDW^-1 hr^-1 / 180.16 g/mol ~ 1.665.
+chem_species.fba_glucose_uptake_bound = 1.665
+# Bounds-parametric LP cache (manylp-style; on by default): the LP
+# solution is certified at init as an affine function of the glucose
+# uptake bound, so kinetic caps (linear/monod) cost no LP solves at
+# runtime. Set 0 to always solve the LP on every call (legacy behavior).
+#chem_species.fba_parametric = 1
+# Cross-check mode: bypass the certified regions and solve the LP on
+# every call (verification only; much slower at colony scale).
+#chem_species.fba_force_solve = 0
+# Parsimonious-FBA (pFBA) canonicalization (on by default): after the
+# biomass LP reaches its optimum, a second LP minimizes the total absolute
+# flux at that optimum, removing degenerate loop fluxes and making
+# exchange fluxes (O2/H2O/H+) canonical. Set 0 for the legacy single-LP
+# vertex (same growth rate; arbitrary degenerate exchange values).
+#chem_species.fba_pfba = 1
+# Cell dry-weight density (g/cm3) converting specific fluxes to moles
+chem_species.fba_gdw_density = 1.0
+# Mass-balance ledger: write every fba_ledger_int steps (0 disables);
+# accumulation runs every step regardless, only the row write is cadenced
+chem_species.fba_ledger_int = 100
+chem_species.fba_ledger_file = "fba_mass_balance.csv"
+# Per-exchange-reaction flux ledger (long format; positive = net secretion
+# into the medium): write every fba_flux_int steps (0 disables); step_mol
+# then aggregates the steps since the previous write, cum_mol is unaffected
+chem_species.fba_flux_int = 100
+chem_species.fba_flux_file = "fba_exchange_fluxes.csv"
+# Nominal medium volume (cm3); when > 0 a cumulative-concentration column
+# cum_uM [µM] is added to the flux ledger for exometabolomics comparison
+#chem_species.fba_medium_volume_cm3 = 1.0e6   # = 1 L
+
+# FBA-mesh NH4 coupling (mesh slot 4; see the fluid.chem_species note
+# above). Default "none": the LP's NH4 exchange keeps its native SBML
+# bound (cobra default 1000 mmol/gDW/hr for this model) and nothing is
+# coupled to the mesh (bit-identical legacy behavior; the exchange is
+# still reported in the fba_nh4_exchange_flux particle field and the
+# exchange ledger). "linear" caps NH4 uptake at
+# fba_nh4_transfer_rate*area*[N] like the glucose law; the rate must be
+# given explicitly (no inheritance from k1). No Monod variant.
+chem_species.fba_nh4_uptake_law = linear
+chem_species.fba_nh4_transfer_rate = 2.0e-5
+# NH4 uptake bound override (mmol/gDW/hr; negative = SBML native 1000)
+#chem_species.fba_nh4_uptake_bound = -1.0
+# NOTE: the NH4 slots grew the particle real block by 2 (checkpoint real
+# variables 45 -> 47); checkpoints written by pre-NH4 builds are not
+# restartable with this one.
+
+# Spatial exchange-rate plotfield: A_exchange_rate [mol/cm3/hr], signed
+# (negative = net uptake by cells, positive = net secretion)
+amr.plt_exch = 1
+
+chem_species.mass_transfer_A = 2.0e-5
+chem_species.mass_transfer_B = 2.0e-5
+chem_species.mass_transfer_C = 2.0e-5
+
+chem_species.branching_probability = 0.0000
+chem_species.splitting_probability = 0.2
+chem_species.fusion_probability = 0.01
+chem_species.max_fusion_separation = 6.0e-4
+chem_species.rg_frequency = 200
+chem_species.density_profile_bins = 50
+chem_species.density_profile_maximum = 0.075
+
+bmx.substeps = 4
+
+#_______________________________________________________________________
+# Cell force parameters
+#
+cell_force.fungi_stiffness = 1.0e6
+cell_force.fungi_wall_stiffness = 1.0e5
+cell_force.cell_stiffness = 1.0e6
+cell_force.cell_wall_stiffness = 1.0e6
+
+cell_force.fungi_boundary_width = 1.0e-4
+cell_force.fungi_wall_boundary_width = 1.0e-04
+cell_force.cell_boundary_width = 1.0e-5
+cell_force.cell_wall_boundary_width = 1.0e-04
+
+cell_force.neighbor_width = 6.25e-3
+
+cell_force.bond_strength = 1.0
+cell_force.bond_cutoff = 5.0e-4
+cell_force.viscous_drag = 200.0
+cell_force.gravity = 0.01
+cell_force.fluctuation_scale = 4.0e-5
+cell_force.fluctuation_mixing = 0.1
