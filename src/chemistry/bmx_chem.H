@@ -260,6 +260,12 @@ class BMXChemistry
   // clamped by mesh availability).
   static bool fba_uptake_none;
 
+  // Optional override of the glucose exchange uptake bound (mmol/gDW/hr,
+  // positive = uptake magnitude). < 0 (default) leaves the SBML native
+  // bound in place; >= 0 replaces it, so uptake capacity can be calibrated
+  // (e.g. to literature q_glc) without editing the SBML file.
+  static Real fba_glucose_uptake_bound;
+
   // Linear-law membrane transfer rate (cm/s). Defaults to the ABC k1.
   static Real fba_transfer_rate;
 

@@ -41,6 +41,7 @@ bool BMXChemistry::fba_uptake_none = false;
 amrex::Real BMXChemistry::fba_transfer_rate = 0.0;
 amrex::Real BMXChemistry::fba_monod_K = 0.0;
 amrex::Real BMXChemistry::fba_v_max = 0.0;
+amrex::Real BMXChemistry::fba_glucose_uptake_bound = -1.0;
 amrex::Real BMXChemistry::fba_gdw_density = 1.0;
 int BMXChemistry::fba_ledger_int = 1;
 std::string BMXChemistry::fba_ledger_file = "fba_mass_balance.csv";
@@ -181,6 +182,11 @@ void BMXChemistry::setParams(const char* /*file*/)
   // Cell dry mass density used to convert specific fluxes to moles.
   fba_gdw_density = 1.0;
   pp.query("fba_gdw_density", fba_gdw_density);
+
+  // Optional override of the SBML model's native glucose exchange uptake
+  // bound (mmol/gDW/hr, positive = uptake magnitude). Negative (default)
+  // leaves the SBML native bound in place.
+  pp.query("fba_glucose_uptake_bound", fba_glucose_uptake_bound);
 
   // Mass-balance ledger cadence (steps; 0 disables) and output path.
   fba_ledger_int = 1;

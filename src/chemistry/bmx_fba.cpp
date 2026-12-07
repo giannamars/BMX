@@ -638,6 +638,21 @@ initialize_from_sbml(const std::string& sbml_file)
 
   load_cache_from_model(document->getModel());
   build_exchange_index();
+
+  // Optional input override of the glucose exchange uptake bound; applied
+  // to the cached model before anything reads it, so the LP variable, the
+  // solve-cache key and the bound report all see the same value.
+  if (BMXChemistry::fba_glucose_uptake_bound >= 0.0) {
+    if (s_glucose_exchange_index < 0) {
+      amrex::Abort("chem_species.fba_glucose_uptake_bound set but the model has no mesh-coupled glucose exchange reaction");
+    }
+    cache.reactions[s_glucose_exchange_index].lower_bound =
+      -static_cast<double>(BMXChemistry::fba_glucose_uptake_bound);
+    amrex::Print() << "FBA glucose uptake bound overridden to "
+                   << BMXChemistry::fba_glucose_uptake_bound
+                   << " mmol/gDW/hr" << std::endl;
+  }
+
   print_exchange_bounds();
 
 #ifdef BMX_USE_ORTOOLS
