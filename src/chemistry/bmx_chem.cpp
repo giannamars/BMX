@@ -44,6 +44,7 @@ amrex::Real BMXChemistry::fba_v_max = 0.0;
 amrex::Real BMXChemistry::fba_glucose_uptake_bound = -1.0;
 bool BMXChemistry::fba_parametric = true;
 bool BMXChemistry::fba_force_solve = false;
+bool BMXChemistry::fba_pfba = true;
 amrex::Real BMXChemistry::fba_gdw_density = 1.0;
 int BMXChemistry::fba_ledger_int = 1;
 std::string BMXChemistry::fba_ledger_file = "fba_mass_balance.csv";
@@ -193,6 +194,7 @@ void BMXChemistry::setParams(const char* /*file*/)
   // Bounds-parametric LP cache flags (see bmx_fba.cpp FbaRegion notes).
   pp.query("fba_parametric", fba_parametric);
   pp.query("fba_force_solve", fba_force_solve);
+  pp.query("fba_pfba", fba_pfba);
 
   // Mass-balance ledger cadence (steps; 0 disables) and output path.
   fba_ledger_int = 1;

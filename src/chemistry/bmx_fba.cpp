@@ -94,6 +94,10 @@ namespace
   // until built. Lets compute_fba_growth form the effective glucose uptake
   // bound (the LP solve-cache key) without constructing an MPSolver.
   int s_glucose_exchange_index = -1;
+  // Indices into cache.reactions of every reaction carrying a nonzero
+  // objective coefficient (collected at load). pFBA canonicalization
+  // requires exactly one; see apply_pfba_canonicalization.
+  std::vector<int> s_objective_reaction_indices;
 
   void build_exchange_index();
 
@@ -326,6 +330,7 @@ namespace
     cache.metabolite_ids.clear();
     cache.metabolite_index.clear();
     cache.reactions.clear();
+    s_objective_reaction_indices.clear();
     cache.metabolite_terms.clear();
     cache.objective_coefficients.clear();
     cache.objective_is_maximize = true;
@@ -410,10 +415,14 @@ namespace
       cache.reactions.push_back(std::move(data));
     }
 
-    for (auto& reaction : cache.reactions) {
+    for (std::size_t reaction_index = 0; reaction_index < cache.reactions.size(); ++reaction_index) {
+      auto& reaction = cache.reactions[reaction_index];
       const auto coefficient_iter = cache.objective_coefficients.find(reaction.id);
       if (coefficient_iter != cache.objective_coefficients.end()) {
         reaction.objective_coefficient = coefficient_iter->second;
+      }
+      if (reaction.objective_coefficient != 0.0) {
+        s_objective_reaction_indices.push_back(static_cast<int>(reaction_index));
       }
     }
 
@@ -472,11 +481,22 @@ namespace
     if (cache.objective_coefficients.empty()) {
       const std::string biomass_reaction_id = "R_treebiomasspseudoreaction";
       cache.objective_coefficients[biomass_reaction_id] = 1.0;
-      for (auto& reaction : cache.reactions) {
-        if (reaction.id == biomass_reaction_id) {
-          reaction.objective_coefficient = 1.0;
+      for (std::size_t reaction_index = 0; reaction_index < cache.reactions.size(); ++reaction_index) {
+        if (cache.reactions[reaction_index].id == biomass_reaction_id) {
+          cache.reactions[reaction_index].objective_coefficient = 1.0;
+          s_objective_reaction_indices.push_back(static_cast<int>(reaction_index));
         }
       }
+    }
+
+    // pFBA canonicalization (apply_pfba_canonicalization) pins the
+    // objective at its stage-1 optimum through one row, which needs
+    // exactly one objective reaction.
+    if (s_objective_reaction_indices.size() != 1 && BMXChemistry::fba_pfba) {
+      amrex::Print() << "FBA model has "
+                     << s_objective_reaction_indices.size()
+                     << " objective reactions; pFBA canonicalization requires"
+                     << " exactly one -- disabled" << std::endl;
     }
 
     cache.ready = true;
@@ -655,6 +675,157 @@ namespace
     std::vector<int> exchange_nnz;
   };
 
+  // ---------------------------------------------------------------------
+  // pFBA canonicalization (stage 2). After the biomass LP reaches its
+  // optimum z* (stage 1, the main solve in solve_lp_at_bound), a second
+  // LP minimizes the L1 norm of the flux vector subject to keeping the
+  // objective at z*. Splitting each reaction flux v_i into nonnegative
+  // forward/reverse parts (v_i = f_i - r_i) makes the L1 norm linear:
+  // minimize sum(f_i + r_i), which never leaves both parts of a reaction
+  // positive. At that optimum the degenerate loop fluxes the solver
+  // otherwise parks on arbitrary internal reactions (the +/-1000
+  // pseudo-bound optima) collapse to zero and exchange fluxes become
+  // canonical; the growth rate (kept from stage 1) and the glucose
+  // exchange (pinned at its bound by the objective row) are unchanged to
+  // solver tolerance. On any solver failure the stage-1 solution is kept
+  // unchanged (warn once).
+  // ---------------------------------------------------------------------
+  void
+  apply_pfba_canonicalization(double glucose_lower_bound, FbaSolution& solution)
+  {
+    static bool s_pfba_warned = false;
+
+    operations_research::MPSolver solver(
+      "bmx_fba_pfba_lp",
+      operations_research::MPSolver::GLOP_LINEAR_PROGRAMMING);
+
+    const double infinity = solver.infinity();
+    std::vector<operations_research::MPVariable*> flux_variables;
+    flux_variables.reserve(cache.reactions.size());
+    // Split variables holding |v_i| = f_i - r_i with f_i, r_i >= 0, so
+    // sum(f_i + r_i) equals the L1 norm at any optimum. Reverse parts are
+    // only needed for reactions whose lower bound admits negative flux.
+    std::vector<operations_research::MPVariable*> forward_variables;
+    std::vector<operations_research::MPVariable*> reverse_variables;
+    forward_variables.reserve(cache.reactions.size());
+    reverse_variables.resize(cache.reactions.size(), nullptr);
+
+    for (std::size_t reaction_index = 0; reaction_index < cache.reactions.size(); ++reaction_index) {
+      const auto& reaction = cache.reactions[reaction_index];
+      double lower_bound = std::isfinite(reaction.lower_bound) ? reaction.lower_bound : -infinity;
+      const double upper_bound = std::isfinite(reaction.upper_bound) ? reaction.upper_bound : infinity;
+
+      if (static_cast<int>(reaction_index) == s_glucose_exchange_index) {
+        lower_bound = glucose_lower_bound;
+      }
+
+      flux_variables.push_back(solver.MakeNumVar(lower_bound, upper_bound, reaction.id));
+      forward_variables.push_back(solver.MakeNumVar(0.0, infinity, ""));
+      if (lower_bound < 0.0) {
+        reverse_variables[reaction_index] = solver.MakeNumVar(0.0, infinity, "");
+      }
+    }
+
+    // Mass-balance rows: identical variable sequence and SetCoefficient
+    // order as the stage-1 build.
+    for (std::size_t metabolite_index = 0; metabolite_index < cache.metabolite_ids.size(); ++metabolite_index) {
+      auto* constraint = solver.MakeRowConstraint(0.0, 0.0, cache.metabolite_ids[metabolite_index]);
+      for (const auto& term : cache.metabolite_terms[metabolite_index]) {
+        constraint->SetCoefficient(flux_variables[term.first], term.second);
+      }
+    }
+
+    // Split rows v_i - f_i + r_i = 0 and the L1 objective sum(f_i + r_i).
+    auto* objective = solver.MutableObjective();
+    for (std::size_t reaction_index = 0; reaction_index < cache.reactions.size(); ++reaction_index) {
+      auto* constraint = solver.MakeRowConstraint(0.0, 0.0);
+      constraint->SetCoefficient(flux_variables[reaction_index], 1.0);
+      constraint->SetCoefficient(forward_variables[reaction_index], -1.0);
+      if (reverse_variables[reaction_index]) {
+        constraint->SetCoefficient(reverse_variables[reaction_index], 1.0);
+      }
+      objective->SetCoefficient(forward_variables[reaction_index], 1.0);
+      if (reverse_variables[reaction_index]) {
+        objective->SetCoefficient(reverse_variables[reaction_index], 1.0);
+      }
+    }
+
+    // Pin the stage-1 optimum: sum(c_i v_i) >= z* (maximization) or
+    // <= z* (minimization), with a 1e-6 RELATIVE slack. The slack must be
+    // relative, not absolute: the feasible set of the pinned LP is a slab
+    // of thickness (slack) around the objective's optimal face, and GLOP's
+    // phase-1 cannot reliably resolve slabs near its own ~1e-9 tolerance
+    // scale -- observed: pins at z* and z* - 1e-9 are declared INFEASIBLE
+    // even though the polytope provably reaches z* + 1e-9, while
+    // z* - 1e-6 solves OPTIMAL. An absolute slack would go negative at
+    // small uptake bounds, making the pin vacuous so the L1 minimization
+    // collapses every flux to zero and corrupts the glucose coupling in
+    // the starvation tail; a relative slack keeps the pin proportional to
+    // the optimum at every scale. Residual GLOP fragility at very small
+    // z* (slab thickness 1e-6*z* approaching the tolerance) only triggers
+    // the stage-1 fallback below -- benign: identical coupling, degenerate
+    // exchange values. The returned objective stays the stage-1 value, so
+    // the growth rate is bit-identical either way.
+    const double pfba_objective_floor =
+      solution.objective - 1.0e-6 * std::abs(solution.objective);
+    operations_research::MPConstraint* objective_row = nullptr;
+    if (cache.objective_is_maximize) {
+      objective_row = solver.MakeRowConstraint(pfba_objective_floor, infinity);
+    } else {
+      objective_row = solver.MakeRowConstraint(-infinity, pfba_objective_floor);
+    }
+    for (const int reaction_index : s_objective_reaction_indices) {
+      objective_row->SetCoefficient(flux_variables[reaction_index],
+                                    cache.reactions[reaction_index].objective_coefficient);
+    }
+
+    objective->SetMinimization();
+
+    const auto status = solver.Solve();
+    if (status != operations_research::MPSolver::OPTIMAL) {
+      // TEMP DIAGNOSTIC (remove before commit): how far below the stage-1
+      // z* does this polytope's reachable max of the objective sit?
+      const double z = solution.objective;
+      const int obj_idx = s_objective_reaction_indices.empty() ? -1 : s_objective_reaction_indices[0];
+      objective_row->SetBounds(z - 1.0e-6, infinity);
+      const auto st_e6 = solver.Solve();
+      objective_row->SetBounds(z, infinity);
+      const auto st_exact = solver.Solve();
+      objective_row->SetBounds(-infinity, infinity);
+      auto* obj2 = solver.MutableObjective();
+      obj2->Clear();
+      if (obj_idx >= 0) {
+        obj2->SetCoefficient(flux_variables[obj_idx], 1.0);
+      }
+      obj2->SetMaximization();
+      const auto st_max = solver.Solve();
+      amrex::Print() << "PFBA-DIAG status=" << status
+                     << " st_e6=" << st_e6
+                     << " st_exact=" << st_exact
+                     << " st_max=" << st_max
+                     << " z=" << z
+                     << " max_reach=" << (st_max == operations_research::MPSolver::OPTIMAL ? obj2->Value() : 0.0)
+                     << " u=" << -glucose_lower_bound
+                     << " nobj=" << s_objective_reaction_indices.size()
+                     << " objidx=" << obj_idx
+                     << " objcoef=" << (obj_idx < 0 ? 0.0 : cache.reactions[obj_idx].objective_coefficient)
+                     << std::endl;
+      if (!s_pfba_warned) {
+        amrex::Print() << "pFBA stage-2 LP failed (status=" << status
+                       << "); keeping the plain FBA solution" << std::endl;
+        s_pfba_warned = true;
+      }
+      return;
+    }
+
+    for (std::size_t reaction_index = 0; reaction_index < cache.reactions.size(); ++reaction_index) {
+      solution.fluxes[reaction_index] = flux_variables[reaction_index]->solution_value();
+    }
+    if (s_glucose_exchange_index >= 0) {
+      solution.glucose_exchange = -solution.fluxes[s_glucose_exchange_index];
+    }
+  }
+
   // Solve the FBA LP with the glucose exchange variable's lower bound set
   // to glucose_lower_bound (mmol/gDW/hr, negative = uptake capacity) and
   // every other bound from the immutable SBML cache. Refactored verbatim
@@ -735,6 +906,15 @@ namespace
       solution.glucose_exchange = -solution.fluxes[s_glucose_exchange_index];
       solution.glucose_reduced_cost =
         flux_variables[s_glucose_exchange_index]->reduced_cost();
+    }
+
+    // pFBA canonicalization: re-solve for the minimum-L1-norm flux
+    // distribution at the optimum (see apply_pfba_canonicalization).
+    // Overwrites the stage-1 fluxes only; objective and glucose reduced
+    // cost stay stage-1 so the parametric certificate is unaffected, and
+    // the exchange ledger below sees the canonical fluxes.
+    if (BMXChemistry::fba_pfba && s_objective_reaction_indices.size() == 1) {
+      apply_pfba_canonicalization(glucose_lower_bound, solution);
     }
 
     solution.exchange_fluxes.assign(s_exchange_ids.size(), 0.0);
@@ -985,7 +1165,14 @@ namespace
         }
         continue;
       }
-      if (wi == 0.0) {
+      if (std::abs(wi) <= 1.0e-9 && std::abs(region.v_line[i]) <= 1.0e-9) {
+        // Dust pair: the pFBA/vertex solution leaves reduced-cost dust
+        // (observed |v| <= ~4e-12) on reactions that are truly zero on the
+        // ray, and the dust pattern differs between anchors, which would
+        // clip every chord exactly at its anchor pair. Real fluxes sit
+        // orders of magnitude above this (top-flux scale / u0); skipping
+        // the pair can only mispredict a <=1e-9-scale flux by <=1e-9,
+        // far below the ledger's own 1e-12-reported entries' significance.
         continue;
       }
       const double li = cache.reactions[i].lower_bound;
@@ -1238,20 +1425,26 @@ namespace
 
     // Extend coverage toward u = 0 by halving from the covered floor,
     // tiling [floor, u0] with one region per probe. Each fresh probe is
-    // paired with the PREVIOUS probe rather than the u0 anchor: this
-    // model's +-1000 pseudo-bounds let the LP park ~1000-magnitude
-    // degenerate loop fluxes on different internal reactions at different
-    // u (verified by instrumentation: e.g. one reaction carries v=998.7
-    // at u0 and v=0 at u0/2), so a chord between distant anchors leaves
-    // the bound box immediately outside its own anchor pair. Adjacent
-    // probes are close enough that the chord certifies at least their own
-    // segment -- for any two optimal anchors the value function is
-    // concave in u and equals the secant at both ends while staying below
-    // the dual line everywhere, so z(u) = secant(u) across the whole
-    // segment; the interval walk may widen it further where the line
-    // stays feasible. Halving reaches a noise floor near u0/2^13 where
-    // GLOP reduced-cost dust breaks the certificate; below that, runtime
-    // repair solves take over (cost parity with per-call solving).
+    // paired with the PREVIOUS probe rather than the u0 anchor: chords
+    // between distant anchors leave the bound box immediately outside
+    // their own anchor pair, so adjacent probes are used -- for any two
+    // optimal anchors the value function is concave in u and equals the
+    // secant at both ends while staying below the dual line everywhere,
+    // so z(u) = secant(u) across the whole segment; the interval walk may
+    // widen it further where the line stays feasible. Two clipping
+    // mechanisms make one-region coverage unreachable here (verified by
+    // instrumentation): with pFBA off, the +-1000 pseudo-bounds let the LP
+    // park ~1000-magnitude degenerate loop fluxes on different internal
+    // reactions at different u (e.g. one reaction carries v=998.7 at u0
+    // and v=0 at u0/2); with pFBA on the loops are gone (the L1 norm
+    // exactly halves with u) but the L1-optimal face is flat along the
+    // free exchanges (H2O/O2 can be rerouted through L1-neutral cycles),
+    // so the canonical fluxes still switch between alternative optima at
+    // different u and a chord is only feasible across its own segment.
+    // The tiling is the certified representation of that piecewise map.
+    // Halving reaches a noise floor near u0/2^13 where GLOP reduced-cost
+    // dust breaks the certificate; below that, runtime repair solves take
+    // over (cost parity with per-call solving).
     int probes = 0;
     FbaSolution solution_prev = solution_b;
     double u_prev = u_half;

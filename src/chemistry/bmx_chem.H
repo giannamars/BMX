@@ -276,6 +276,15 @@ class BMXChemistry
   // LP on every call even when fba_parametric = true.
   static bool fba_force_solve;
 
+  // Parsimonious-FBA (pFBA) canonicalization: when true (default), each
+  // LP solve is followed by a second LP minimizing the L1 norm of the
+  // flux vector subject to keeping the biomass optimum. This removes the
+  // degenerate ~1000-magnitude loop fluxes the solver otherwise parks on
+  // arbitrary internal reactions and makes exchange fluxes (O2/H2O/H+)
+  // canonical and reproducible across solver builds. Growth rate and
+  // glucose exchange are unchanged to solver tolerance.
+  static bool fba_pfba;
+
   // Linear-law membrane transfer rate (cm/s). Defaults to the ABC k1.
   static Real fba_transfer_rate;
 

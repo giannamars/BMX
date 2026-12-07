@@ -164,6 +164,12 @@ chem_species.fba_glucose_uptake_bound = 1.665
 # Cross-check mode: bypass the certified regions and solve the LP on
 # every call (verification only; much slower at colony scale).
 #chem_species.fba_force_solve = 0
+# Parsimonious-FBA (pFBA) canonicalization (on by default): after the
+# biomass LP reaches its optimum, a second LP minimizes the total absolute
+# flux at that optimum, removing degenerate loop fluxes and making
+# exchange fluxes (O2/H2O/H+) canonical. Set 0 for the legacy single-LP
+# vertex (same growth rate; arbitrary degenerate exchange values).
+#chem_species.fba_pfba = 1
 # Cell dry-weight density (g/cm3) converting specific fluxes to moles
 chem_species.fba_gdw_density = 1.0
 # Mass-balance ledger: write every fba_ledger_int steps (0 disables);
