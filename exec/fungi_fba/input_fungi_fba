@@ -156,6 +156,14 @@ chem_species.fba_uptake_law = none
 # Glucose uptake bound override (mmol/gDW/hr; negative = SBML native 1.0).
 # Literature q_glc ~ 0.3 g glucose gCDW^-1 hr^-1 / 180.16 g/mol ~ 1.665.
 chem_species.fba_glucose_uptake_bound = 1.665
+# Bounds-parametric LP cache (manylp-style; on by default): the LP
+# solution is certified at init as an affine function of the glucose
+# uptake bound, so kinetic caps (linear/monod) cost no LP solves at
+# runtime. Set 0 to always solve the LP on every call (legacy behavior).
+#chem_species.fba_parametric = 1
+# Cross-check mode: bypass the certified regions and solve the LP on
+# every call (verification only; much slower at colony scale).
+#chem_species.fba_force_solve = 0
 # Cell dry-weight density (g/cm3) converting specific fluxes to moles
 chem_species.fba_gdw_density = 1.0
 # Mass-balance ledger: write every fba_ledger_int steps (0 disables);

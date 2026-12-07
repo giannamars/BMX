@@ -266,6 +266,16 @@ class BMXChemistry
   // (e.g. to literature q_glc) without editing the SBML file.
   static Real fba_glucose_uptake_bound;
 
+  // Bounds-parametric LP cache (manylp-style): when true (default), the
+  // LP solution is certified at init as an affine function of the
+  // glucose uptake bound and evaluated per particle without a solver
+  // call; false = always solve the LP on every call (legacy behavior).
+  static bool fba_parametric;
+
+  // Cross-check mode: bypass the parametric region atlas and solve the
+  // LP on every call even when fba_parametric = true.
+  static bool fba_force_solve;
+
   // Linear-law membrane transfer rate (cm/s). Defaults to the ABC k1.
   static Real fba_transfer_rate;
 
