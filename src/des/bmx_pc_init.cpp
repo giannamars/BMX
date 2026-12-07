@@ -93,6 +93,8 @@ void BMXParticleContainer::InitParticlesAscii (const std::string& file)
       host_particles[i].rdata(realIdx::abc_dvdt) = 0.0;
       host_particles[i].rdata(realIdx::fba_dglucose) = 0.0;
       host_particles[i].rdata(realIdx::fba_glucose_exchange_flux) = 0.0;
+      host_particles[i].rdata(realIdx::fba_dnh4) = 0.0;
+      host_particles[i].rdata(realIdx::fba_nh4_exchange_flux) = 0.0;
       bmxchem->setIntegers(&host_particles[i].idata(0));
       host_particles[i].rdata(realIdx::bond_scale) = 1.0;
       host_particles[i].idata(intIdx::fuse_tip) = 0;

@@ -12,7 +12,7 @@ namespace BMXFBA
   const std::string& sbml_model_path();
 
   struct ParticleInput {
-    Real area, volume, a_in, a_out;
+    Real area, volume, a_in, a_out, n_out;
     int cell_type, particle_id;
   };
 
@@ -24,9 +24,14 @@ namespace BMXFBA
   //     flux convention for exchange reactions written "met -->": negative
   //     flux is uptake, positive is secretion, so the reported value is
   //     -(LP flux).
+  //   nh4_exchange_mmol_gdw_hr: same convention for NH4+. The LP always
+  //     produces it at its effective bound (native when the NH4 uptake law
+  //     is "none"); the CALLER couples it to the mesh (fba_dnh4) only when
+  //     the law is active.
   struct FbaResult {
     Real mu_hr;
     Real glucose_exchange_mmol_gdw_hr;
+    Real nh4_exchange_mmol_gdw_hr;
   };
 
   FbaResult compute_fba_growth(const ParticleInput& particle, Real time, Real dt);

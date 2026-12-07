@@ -379,6 +379,11 @@ class bmx : public AmrCore
     Real m_fba_cum_uptake_mol  = 0.0;
     Real m_step_applied_sink_mol = 0.0;
     Real m_cum_applied_sink_mol  = 0.0;
+    // Same accounting for the FBA-coupled NH4 (mesh slot 4).
+    Real m_fba_step_uptake_nh4_mol = 0.0;
+    Real m_fba_cum_uptake_nh4_mol  = 0.0;
+    Real m_step_applied_sink_nh4_mol = 0.0;
+    Real m_cum_applied_sink_nh4_mol  = 0.0;
 
     // True once the mass-balance ledger file has its header
     bool m_fba_ledger_header_written = false;

@@ -287,6 +287,11 @@ bmx::WritePlotFile (std::string& plot_file, int nstep, Real time )
           } else if (i == realIdx::fba_glucose_exchange_flux) {
             // Signed specific exchange in mmol/gDW/hr (positive = uptake)
             real_comp_names.push_back("fba_glucose_exchange_flux");
+          } else if (i == realIdx::fba_dnh4) {
+            // NH4 versions of the two slots above
+            real_comp_names.push_back("fba_nh4_exchange_moles");
+          } else if (i == realIdx::fba_nh4_exchange_flux) {
+            real_comp_names.push_back("fba_nh4_exchange_flux");
           } else if (i == realIdx::first_data + NUM_CHEM_COMPONENTS) {
             real_comp_names.push_back("A_exchange_scratch");
           } else {

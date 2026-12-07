@@ -96,6 +96,20 @@ amr.check_file     ="chk"
 
 #! Fluid model settings
 #
+# Mesh species slots: A = glucose (FBA-coupled), B/C/D = ABC-network
+# species, and the last slot. The last slot is FBA-coupled as NH4+ ("N";
+# KEGG C01342) when chem_species.fba_nh4_uptake_law = linear (see the
+# coupling block below); with the default law "none" it stays an inert
+# tracer (this input keeps it at diffusion 0 / concentration 0). To run
+# NH4, relabel it "N", give it a diffusion coefficient (~2e-5 cm2/s for
+# NH4+ in water) and a seeded init concentration, e.g.
+#   fluid.chem_species      = A B C D N
+#   fluid.chem_species_diff = 6.0e-10 0.0 6.0e-10 6.0e-10 2.0e-5
+#   fluid.init_conc_species = 2.0e-5 0.0 2.0e-6 2.0e-5 2.0e-5
+# (the bacterial E-path increment shares the slot's particle position but
+# is identically zero for both cell types, so the slot is free; NOTE the
+# bacterial E-path itself is incompatible with an NH4-coupled slot until
+# bacteria return to the model).
 fluid.solve = fluid
 fluid.chem_species      = A B C D F
 fluid.chem_species_diff = 6.0e-10 0.0 6.0e-10 6.0e-10 0.0
@@ -184,6 +198,23 @@ chem_species.fba_flux_file = "fba_exchange_fluxes.csv"
 # Nominal medium volume (cm3); when > 0 a cumulative-concentration column
 # cum_uM [µM] is added to the flux ledger for exometabolomics comparison
 #chem_species.fba_medium_volume_cm3 = 1.0e6   # = 1 L
+
+# FBA-mesh NH4 coupling (mesh slot 4; see the fluid.chem_species note
+# above). Default "none": the LP's NH4 exchange keeps its native SBML
+# bound (cobra default 1000 mmol/gDW/hr for this model) and nothing is
+# coupled to the mesh (bit-identical legacy behavior; the exchange is
+# still reported in the fba_nh4_exchange_flux particle field and the
+# exchange ledger). "linear" caps NH4 uptake at
+# fba_nh4_transfer_rate*area*[N] like the glucose law; the rate must be
+# given explicitly (no inheritance from k1). No Monod variant.
+#chem_species.fba_nh4_uptake_law = none
+#chem_species.fba_nh4_uptake_law = linear
+#chem_species.fba_nh4_transfer_rate = 2.0e-5
+# NH4 uptake bound override (mmol/gDW/hr; negative = SBML native 1000)
+#chem_species.fba_nh4_uptake_bound = -1.0
+# NOTE: the NH4 slots grew the particle real block by 2 (checkpoint real
+# variables 45 -> 47); checkpoints written by pre-NH4 builds are not
+# restartable with this one.
 
 # Spatial exchange-rate plotfield: A_exchange_rate [mol/cm3/hr], signed
 # (negative = net uptake by cells, positive = net secretion)

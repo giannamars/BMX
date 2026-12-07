@@ -1607,6 +1607,10 @@ void xferMeshToParticleAndUpdateChem(Real grid_vol, Real npart,
   // (negative = sink), so uptake subtracts and secretion adds.
   if (fba_owns_fungi) {
     p_vals[10] -= cell_par[realIdx::fba_dglucose];
+    // NH4 -> mesh slot 4 (p_vals[14] = first_conc_inc + 4). The bacterial
+    // E-path increments (dE1/dE2) are identically zero for both cell
+    // types, leaving this slot exclusively to the FBA NH4 exchange.
+    p_vals[14] -= cell_par[realIdx::fba_dnh4];
   }
 
   Real new_cell_vol = cell_par[realIdx::vol];

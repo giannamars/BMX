@@ -95,6 +95,8 @@ namespace
   // until built. Lets compute_fba_growth form the effective glucose uptake
   // bound (the LP solve-cache key) without constructing an MPSolver.
   int s_glucose_exchange_index = -1;
+  // Same for the mesh-coupled NH4+ exchange (mesh_component == 4).
+  int s_nh4_exchange_index = -1;
   // Indices into cache.reactions of every reaction carrying a nonzero
   // objective coefficient (collected at load). The lexicographic
   // canonicalization requires exactly one; see
@@ -133,8 +135,12 @@ namespace
   // KEGG exchange reaction -> BMX mesh species mapping. This table is the
   // extension point for coupling additional metabolites (e.g. O2, CO2) or
   // additional cell types: add rows mapping an exchange reaction to the
-  // mesh component index it depletes/replenishes. Currently only glucose
-  // (KEGG C00031) is coupled, mapped to mesh component 0 ("A").
+  // mesh component index it depletes/replenishes. Coupled: glucose
+  // (KEGG C00031 -> mesh component 0, "A") and NH4+ (KEGG C01342 ->
+  // mesh component 4, "N"; the slot the input formerly labeled "F").
+  // The BACTERIAL E-path increment (chemistry kernel dE1/dE2) shares
+  // slot 4's p_vals position but is identically zero for both cell
+  // types, leaving the slot free for the FBA NH4 increment.
   // ---------------------------------------------------------------------
   struct MeshExchangeSpec
   {
@@ -144,22 +150,28 @@ namespace
 
   static const std::vector<MeshExchangeSpec> mesh_exchange_map = {
     {"R_Ex_C00031", 0},   // D-glucose -> species A
+    {"R_Ex_C01342", 4},   // NH4+ -> species N (mesh slot 4)
   };
 
   // ---------------------------------------------------------------------
-  // Uptake cap (mmol/gDW/hr) limiting how fast a particle may import
-  // glucose from the medium, given the local mesh concentration. Two
-  // runtime-selectable laws (chem_species.fba_uptake_law):
-  //   linear: transfer_rate [cm/s] * area [cm2] * [A] [mol/cm3]
+  // Uptake cap (mmol/gDW/hr) limiting how fast a particle may import a
+  // coupled metabolite from the medium, given the local mesh
+  // concentration. Runtime-selectable laws (chem_species.fba_uptake_law,
+  // fba_nh4_uptake_law):
+  //   linear: transfer_rate [cm/s] * area [cm2] * [C] [mol/cm3]
   //           -> mol/s -> mmol/hr / cell mass [gDW]
   //   monod : v_max [mmol/gDW/hr] * C/(K + C), C = [A] [mol/cm3]
+  //           (glucose only; NH4 is linear-or-none)
   // Secretion is never capped (the LP's upper bound stays unlimited);
   // only the uptake direction is kinetically limited, as in COMETS.
   // ---------------------------------------------------------------------
+  enum class CoupledMetabolite { glucose, nh4 };
+
   double
   specific_flux_cap_from_concentration(double concentration_mol_per_cm3,
                                        double cell_area_cm2,
-                                       double cell_volume_cm3)
+                                       double cell_volume_cm3,
+                                       CoupledMetabolite metabolite)
   {
     constexpr double seconds_per_hour = 3600.0;
     constexpr double mmol_per_mol = 1000.0;
@@ -169,13 +181,17 @@ namespace
     const double positive_volume = std::max(cell_volume_cm3, std::numeric_limits<double>::min());
     const double cell_mass_gdw = positive_volume * BMXChemistry::fba_gdw_density;
 
-    if (BMXChemistry::fba_uptake_is_monod) {
+    if (metabolite == CoupledMetabolite::glucose && BMXChemistry::fba_uptake_is_monod) {
       return BMXChemistry::fba_v_max * positive_concentration /
              (BMXChemistry::fba_monod_K + positive_concentration);
     }
 
+    const double transfer_rate = (metabolite == CoupledMetabolite::glucose)
+      ? BMXChemistry::fba_transfer_rate
+      : BMXChemistry::fba_nh4_transfer_rate;
+
     const double total_uptake_mol_per_s =
-      BMXChemistry::fba_transfer_rate * positive_area * positive_concentration;
+      transfer_rate * positive_area * positive_concentration;
 
     return total_uptake_mol_per_s * seconds_per_hour * mmol_per_mol / cell_mass_gdw;
   }
@@ -558,14 +574,19 @@ namespace
     s_step_mol.assign(s_exchange_indices.size(), 0.0);
     s_cum_mol.assign(s_exchange_indices.size(), 0.0);
 
-    // Locate the mesh-coupled glucose exchange reaction (the solve-cache
-    // key source in compute_fba_growth).
+    // Locate the mesh-coupled exchange reactions (the solve-cache key
+    // sources in compute_fba_growth).
     s_glucose_exchange_index = -1;
+    s_nh4_exchange_index = -1;
     for (std::size_t i = 0; i < cache.reactions.size(); ++i) {
       for (const auto& exchange_spec : mesh_exchange_map) {
-        if (exchange_spec.mesh_component == 0 &&
-            cache.reactions[i].id == exchange_spec.exchange_reaction) {
+        if (cache.reactions[i].id != exchange_spec.exchange_reaction) {
+          continue;
+        }
+        if (exchange_spec.mesh_component == 0) {
           s_glucose_exchange_index = static_cast<int>(i);
+        } else if (exchange_spec.mesh_component == 4) {
+          s_nh4_exchange_index = static_cast<int>(i);
         }
       }
     }
@@ -667,6 +688,11 @@ namespace
     double objective = 0.0;
     // Signed specific glucose exchange (mmol/gDW/hr), + = net uptake.
     double glucose_exchange = 0.0;
+    // Signed specific NH4+ exchange (mmol/gDW/hr), same convention;
+    // extracted whenever the model has the mesh-coupled NH4 exchange
+    // reaction (the LP value at its effective bound, native when the
+    // NH4 uptake law is "none").
+    double nh4_exchange = 0.0;
     // Glucose variable's LP reduced cost at the solved bound; the dual
     // certificate for the bounds-parametric cache (dz/du == -s_glc on a
     // region with no interior breakpoint).
@@ -767,7 +793,9 @@ namespace
   // logicals -- only columns can carry fixings here.
   // ---------------------------------------------------------------------
   void
-  apply_lexicographic_canonicalization(double glucose_lower_bound, FbaSolution& solution)
+  apply_lexicographic_canonicalization(
+    const std::vector<std::pair<int, double>>& bound_overrides,
+    FbaSolution& solution)
   {
     static bool s_pfba_warned = false;
     static bool s_tiebreak_warned = false;
@@ -814,8 +842,10 @@ namespace
       double lower_bound = std::isfinite(reaction.lower_bound) ? reaction.lower_bound : -infinity;
       const double upper_bound = std::isfinite(reaction.upper_bound) ? reaction.upper_bound : infinity;
 
-      if (static_cast<int>(reaction_index) == s_glucose_exchange_index) {
-        lower_bound = glucose_lower_bound;
+      for (const auto& bound_override : bound_overrides) {
+        if (bound_override.first == static_cast<int>(reaction_index)) {
+          lower_bound = bound_override.second;
+        }
       }
 
       flux_variables.push_back(solver.MakeNumVar(lower_bound, upper_bound, reaction.id));
@@ -1030,33 +1060,21 @@ namespace
     if (s_glucose_exchange_index >= 0) {
       solution.glucose_exchange = -solution.fluxes[s_glucose_exchange_index];
     }
+    if (s_nh4_exchange_index >= 0) {
+      solution.nh4_exchange = -solution.fluxes[s_nh4_exchange_index];
+    }
   }
 
-  // Solve the FBA LP with the glucose exchange variable's lower bound set
-  // to glucose_lower_bound (mmol/gDW/hr, negative = uptake capacity) and
-  // every other bound from the immutable SBML cache. Refactored verbatim
-  // from compute_fba_growth's fresh-solve path; the LP row build walks the
-  // precomputed per-metabolite adjacency (cache.metabolite_terms), which
-  // reproduces the reaction-ascending SetCoefficient sequence of the
-  // nested scan it replaces while dropping its O(n_metabolites x
-  // n_reactions) cost.
   // Solve the FBA LP with a subset of exchange variables' lower bounds
-  // overridden. Two wrappers below provide the historical single-glucose
-  // signature and the k-D vector signature used by the parametric atlas
+  // overridden (the coupled exchanges' effective bounds; every other
+  // bound from the immutable SBML cache). Two wrappers below provide the
+  // explicit (index, bound) signature used by the legacy/force-solve path
+  // and the k-D uptake-vector signature used by the parametric atlas
   // (probe and validation solves); the variable-creation order in the LP
   // build is unchanged, so every LP is bit-identical to the pre-D2 build
   // for the same bounds.
   FbaSolution
   solve_lp_at_bounds(const std::vector<std::pair<int, double>>& overrides);
-  FbaSolution
-  solve_lp_at_bound(double glucose_lower_bound)
-  {
-    std::vector<std::pair<int, double>> overrides;
-    if (s_glucose_exchange_index >= 0) {
-      overrides.emplace_back(s_glucose_exchange_index, glucose_lower_bound);
-    }
-    return solve_lp_at_bounds(overrides);
-  }
 
   // k-D variant: one override per active parametric exchange, bound
   // -u_j (u_j = the param's effective uptake limit, positive).
@@ -1162,11 +1180,15 @@ namespace
     // from the medium, negative = net secretion back into the medium. The
     // exchange reactions are written "met -->" so the LP flux sign is the
     // opposite of the medium-side convention. No zero-clamp here: glucose
-    // secretion returns to the medium through the signed coupling.
+    // secretion returns to the medium through the signed coupling. NH4+
+    // (mesh slot 4) is extracted the same way.
     if (s_glucose_exchange_index >= 0) {
       solution.glucose_exchange = -solution.fluxes[s_glucose_exchange_index];
       solution.glucose_reduced_cost =
         flux_variables[s_glucose_exchange_index]->reduced_cost();
+    }
+    if (s_nh4_exchange_index >= 0) {
+      solution.nh4_exchange = -solution.fluxes[s_nh4_exchange_index];
     }
 
     // Lexicographic canonicalization (pFBA + unique-vertex tie-break):
@@ -1177,19 +1199,11 @@ namespace
     // the biomass identity is unaffected); the exchange ledger below
     // sees the canonical fluxes.
     if (BMXChemistry::fba_pfba && s_objective_reaction_indices.size() == 1) {
-      // The canonicalization LP must see the SAME glucose bound the
-      // stage-1 solve saw. Default = the native cached bound (the k=0
-      // path passes no overrides at all -- the LP sits at its native
-      // bounds); an explicit override wins.
-      double glucose_lower_bound = (s_glucose_exchange_index >= 0)
-        ? cache.reactions[s_glucose_exchange_index].lower_bound
-        : -infinity;
-      for (const auto& bound_override : overrides) {
-        if (bound_override.first == s_glucose_exchange_index) {
-          glucose_lower_bound = bound_override.second;
-        }
-      }
-      apply_lexicographic_canonicalization(glucose_lower_bound, solution);
+      // The canonicalization LP must see the SAME coupled-exchange bounds
+      // the stage-1 solve saw: every override is passed through (reactions
+      // not overridden keep their native cached bounds -- the k=0 path
+      // passes no overrides at all, so the LP sits at its native bounds).
+      apply_lexicographic_canonicalization(overrides, solution);
     }
 
     solution.exchange_fluxes.assign(s_exchange_ids.size(), 0.0);
@@ -1203,9 +1217,11 @@ namespace
       }
     }
 
-    if (!std::isfinite(solution.objective) || !std::isfinite(solution.glucose_exchange)) {
+    if (!std::isfinite(solution.objective) || !std::isfinite(solution.glucose_exchange) ||
+        !std::isfinite(solution.nh4_exchange)) {
       amrex::Print() << "FBA LP returned non-finite values (mu=" << solution.objective
-                     << " exchange=" << solution.glucose_exchange << "); ignoring this solve"
+                     << " exchange=" << solution.glucose_exchange
+                     << " nh4=" << solution.nh4_exchange << "); ignoring this solve"
                      << std::endl;
       return solution;
     }
@@ -1264,11 +1280,13 @@ namespace
   }
 
   // One fresh LP solve plus per-call accounting: the legacy path (also
-  // the cross-check and fallback modes). ac_mode extends the debug A/C
-  // check tag ("" on the legacy path).
+  // the cross-check and fallback modes). lp_bound_overrides carries the
+  // coupled exchanges' effective bounds for this solve; ac_mode extends
+  // the debug A/C check tag ("" on the legacy path).
   FbaResult
   solve_and_account(const ParticleInput& particle, Real time, Real dt,
-                    double glucose_uptake_limit, double glucose_lp_bound,
+                    double glucose_uptake_limit,
+                    const std::vector<std::pair<int, double>>& lp_bound_overrides,
                     const char* ac_mode)
   {
     if (BMXChemistry::fba_debug) {
@@ -1280,11 +1298,11 @@ namespace
                      << std::endl;
     }
 
-    FbaSolution solution = solve_lp_at_bound(glucose_lp_bound);
+    FbaSolution solution = solve_lp_at_bounds(lp_bound_overrides);
     if (!solution.optimal || !solution.finite) {
       // A failed LP must not remove mass from the medium: report zero
       // growth and zero exchange. The helper's warnings surface failures.
-      return {0.0, 0.0};
+      return {0.0, 0.0, 0.0};
     }
 
     std::unordered_map<std::string, double> flux_by_id;
@@ -1294,7 +1312,8 @@ namespace
     }
     account_and_report(solution, flux_by_id, particle, time, dt, glucose_uptake_limit);
     return {static_cast<Real>(solution.objective),
-            static_cast<Real>(solution.glucose_exchange)};
+            static_cast<Real>(solution.glucose_exchange),
+            static_cast<Real>(solution.nh4_exchange)};
   }
 
   // ---------------------------------------------------------------------
@@ -1336,10 +1355,12 @@ namespace
     // [n x k], slopes[i*k + j] = d(v_i)/d(u_j).
     double obj_line = 0.0;   // biomass objective at the anchor (1/hr)
     double glc_line = 0.0;   // signed glucose exchange at the anchor (+ = uptake)
+    double nh4_line = 0.0;   // signed NH4 exchange at the anchor (+ = uptake)
     double obj_final_line = 0.0;  // final-stage objective at the anchor
     int final_stage = 1;     // stage that produced v_line (1|2|3)
     std::vector<double> w_obj;   // k: d(objective)/d(u_j)
     std::vector<double> w_glc;   // k: d(glucose exchange)/d(u_j)
+    std::vector<double> w_nh4;   // k: d(NH4 exchange)/d(u_j)
     // Dense flux vector at the anchor and slope columns, cache.reactions
     // order.
     std::vector<double> v_line;
@@ -1372,8 +1393,15 @@ namespace
   // for extend_atlas (the call site is serial).
   std::vector<FbaRegion> s_regions;
   bool s_parametric_ok = false;
-  // Largest u known infeasible (feasibility is monotone in u); -1 = none.
-  double s_infeasible_below = -1.0;
+  // Known-infeasible uptake points. Feasibility is monotone in every u_j
+  // (lowering any uptake bound only shrinks the feasible box), so the
+  // feasible set is a down-set: anything componentwise <= a failed point
+  // is infeasible too. We keep the non-dominated failed points; a query
+  // dominated by any of them is condemned without a solve. (D1/D2's
+  // scalar s_infeasible_below was the k == 1 single-point special case.)
+  // The LP family is provably feasible for all u >= 0 (all-zero flux), so
+  // in practice this list stays empty -- it is a safety net only.
+  std::vector<std::vector<double>> s_infeasible_points;
   // Admission floor per param: repair-time region admission skips its
   // probe solves for any coordinate at or below its floor, where the
   // certificate is not attainable (GLOP reduced-cost dust at tiny u;
@@ -1427,7 +1455,8 @@ namespace
   // back to per-call solves.
   bool
   build_region_core(const std::vector<double>& v_a, double obj_a, double glc_a,
-                    double obj_final_a, const std::vector<double>& s_primary_a,
+                    double nh4_a, double obj_final_a,
+                    const std::vector<double>& s_primary_a,
                     const std::vector<double>& s_final_a, int final_stage_a,
                     const std::vector<double>& u_a, const std::vector<double>& delta,
                     const std::vector<FbaSolution>& probes, FbaRegion& region);
@@ -1446,14 +1475,16 @@ namespace
       s_primary[j] = anchor.stage1_reduced_cost[s_param_indices[j]];
     }
     return build_region_core(anchor.fluxes, anchor.objective,
-                             anchor.glucose_exchange, anchor.objective_final,
+                             anchor.glucose_exchange, anchor.nh4_exchange,
+                             anchor.objective_final,
                              s_primary, anchor.param_reduced_cost_final,
                              anchor.final_stage, u_a, delta, probes, region);
   }
 
   bool
   build_region_core(const std::vector<double>& v_a, double obj_a, double glc_a,
-                    double obj_final_a, const std::vector<double>& s_primary_a,
+                    double nh4_a, double obj_final_a,
+                    const std::vector<double>& s_primary_a,
                     const std::vector<double>& s_final_a, int final_stage_a,
                     const std::vector<double>& u_a, const std::vector<double>& delta,
                     const std::vector<FbaSolution>& probes, FbaRegion& region)
@@ -1475,6 +1506,7 @@ namespace
     region.u_anchor = u_a;
     region.obj_line = obj_a;
     region.glc_line = glc_a;
+    region.nh4_line = nh4_a;
     region.obj_final_line = obj_final_a;
     region.final_stage = final_stage_a;
     region.s_primary = s_primary_a;
@@ -1483,12 +1515,14 @@ namespace
     region.slopes.assign(n * k, 0.0);
     region.w_obj.assign(k, 0.0);
     region.w_glc.assign(k, 0.0);
+    region.w_nh4.assign(k, 0.0);
     for (std::size_t j = 0; j < k; ++j) {
       for (std::size_t i = 0; i < n; ++i) {
         region.slopes[i * k + j] = (probes[j].fluxes[i] - v_a[i]) / delta[j];
       }
       region.w_obj[j] = (probes[j].objective - obj_a) / delta[j];
       region.w_glc[j] = (probes[j].glucose_exchange - glc_a) / delta[j];
+      region.w_nh4[j] = (probes[j].nh4_exchange - nh4_a) / delta[j];
     }
 
     // Certificate at the anchor (defect D3), both identities per param:
@@ -1873,8 +1907,11 @@ namespace
         max_dev_id = s_exchange_ids[e];
       }
     }
-    amrex::Print() << "FBA parametric region validation at u=" << u_val[0]
-                   << ": " << (ok ? "PASS" : "FAIL")
+    amrex::Print() << "FBA parametric region validation at u=[";
+    for (std::size_t j = 0; j < k; ++j) {
+      amrex::Print() << (j ? ", " : "") << u_val[j];
+    }
+    amrex::Print() << "]: " << (ok ? "PASS" : "FAIL")
                    << " (max exchange dev " << max_dev;
     if (!max_dev_id.empty()) {
       amrex::Print() << " on " << max_dev_id;
@@ -1975,7 +2012,8 @@ namespace
     }
     FbaRegion region;
     if (!build_region_core(nearest->v_line, nearest->obj_line,
-                           nearest->glc_line, nearest->obj_final_line,
+                           nearest->glc_line, nearest->nh4_line,
+                           nearest->obj_final_line,
                            nearest->s_primary, nearest->s_final,
                            nearest->final_stage, nearest->u_anchor,
                            {u[0] - nearest->u_anchor[0]}, {solution}, region) ||
@@ -1996,6 +2034,9 @@ namespace
     if (s_glucose_exchange_index >= 0 && !BMXChemistry::fba_uptake_none) {
       s_param_indices.push_back(s_glucose_exchange_index);
     }
+    if (s_nh4_exchange_index >= 0 && !BMXChemistry::fba_nh4_uptake_none) {
+      s_param_indices.push_back(s_nh4_exchange_index);
+    }
   }
 
   // Init-time atlas seeding over the ACTIVE params only (defects
@@ -2015,7 +2056,7 @@ namespace
   {
     s_regions.clear();
     s_parametric_ok = false;
-    s_infeasible_below = -1.0;
+    s_infeasible_points.clear();
     s_admission_floor.clear();
     s_zero_dim_ok = false;
     s_zero_dim_flux_by_id.clear();
@@ -2317,6 +2358,17 @@ initialize_from_sbml(const std::string& sbml_file)
                    << " mmol/gDW/hr" << std::endl;
   }
 
+  if (BMXChemistry::fba_nh4_uptake_bound >= 0.0) {
+    if (s_nh4_exchange_index < 0) {
+      amrex::Abort("chem_species.fba_nh4_uptake_bound set but the model has no mesh-coupled NH4 exchange reaction");
+    }
+    cache.reactions[s_nh4_exchange_index].lower_bound =
+      -static_cast<double>(BMXChemistry::fba_nh4_uptake_bound);
+    amrex::Print() << "FBA NH4 uptake bound overridden to "
+                   << BMXChemistry::fba_nh4_uptake_bound
+                   << " mmol/gDW/hr" << std::endl;
+  }
+
   print_exchange_bounds();
 
 #ifdef BMX_USE_ORTOOLS
@@ -2341,7 +2393,7 @@ FbaResult
 compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
 {
 #ifndef BMX_USE_LIBSBML
-  return {0.0, 0.0};
+  return {0.0, 0.0, 0.0};
 #else
   if (!cache.ready) {
     amrex::Abort("FBA model cache is not initialized");
@@ -2353,7 +2405,7 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
   // To add FBA-driven cell types later, route by particle.cell_type here and
   // extend mesh_exchange_map accordingly.
   if (particle.cell_type != cellType::FUNGI) {
-    return {0.0, 0.0};
+    return {0.0, 0.0, 0.0};
   }
 
 #ifdef BMX_USE_ORTOOLS
@@ -2373,53 +2425,100 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
   // -------------------------------------------------------------------
   const double glucose_cap = BMXChemistry::fba_uptake_none
     ? 0.0
-    : specific_flux_cap_from_concentration(particle.a_out, particle.area, particle.volume);
+    : specific_flux_cap_from_concentration(particle.a_out, particle.area,
+                                           particle.volume,
+                                           CoupledMetabolite::glucose);
+  const double nh4_cap = BMXChemistry::fba_nh4_uptake_none
+    ? 0.0
+    : specific_flux_cap_from_concentration(particle.n_out, particle.area,
+                                           particle.volume,
+                                           CoupledMetabolite::nh4);
   // Effective glucose uptake limit applied this solve (mmol/gDW/hr); used
   // as the cache key and for the debug CSV's uptake_limit column. With the
   // kinetic law it is min(native bound, kinetic cap); with law = none it
   // is the native bound. Identical to -max(lower_bound, -cap) as applied
   // to the LP variable below.
   double glucose_uptake_limit = 0.0;
-  bool limit_known = false;
+  bool glucose_limit_known = false;
   if (s_glucose_exchange_index >= 0 &&
       std::isfinite(cache.reactions[s_glucose_exchange_index].lower_bound)) {
     glucose_uptake_limit = -cache.reactions[s_glucose_exchange_index].lower_bound;
     if (!BMXChemistry::fba_uptake_none) {
       glucose_uptake_limit = std::min(glucose_uptake_limit, glucose_cap);
     }
-    limit_known = true;
+    glucose_limit_known = true;
   }
 
-  // LP bound handed to the solver: with limit_known it is exactly
-  // -glucose_uptake_limit; the pass-through (no finite native bound)
-  // leaves the LP at the native bound.
-  const double glucose_lp_bound = limit_known
-    ? -glucose_uptake_limit
-    : (s_glucose_exchange_index >= 0
-         ? cache.reactions[s_glucose_exchange_index].lower_bound
-         : 0.0);
+  // Effective NH4+ uptake limit (mirrors the glucose block; linear law
+  // only, evaluated at the local mesh NH4 concentration n_out).
+  double nh4_uptake_limit = 0.0;
+  bool nh4_limit_known = false;
+  if (s_nh4_exchange_index >= 0 &&
+      std::isfinite(cache.reactions[s_nh4_exchange_index].lower_bound)) {
+    nh4_uptake_limit = -cache.reactions[s_nh4_exchange_index].lower_bound;
+    if (!BMXChemistry::fba_nh4_uptake_none) {
+      nh4_uptake_limit = std::min(nh4_uptake_limit, nh4_cap);
+    }
+    nh4_limit_known = true;
+  }
+
+  // LP bound overrides for this solve: every coupled exchange with a known
+  // effective limit. An override equal to the native bound (law = none, or
+  // the no-finite-native-bound pass-through) is a no-op, so the LP handed
+  // to the solver is bit-identical to the pre-D3 single-glucose build.
+  std::vector<std::pair<int, double>> lp_bound_overrides;
+  lp_bound_overrides.reserve(2);
+  if (glucose_limit_known) {
+    lp_bound_overrides.emplace_back(s_glucose_exchange_index,
+                                    -glucose_uptake_limit);
+  }
+  if (nh4_limit_known) {
+    lp_bound_overrides.emplace_back(s_nh4_exchange_index,
+                                    -nh4_uptake_limit);
+  }
 
   // Legacy / cross-check / fallback mode: a real LP solve on every call.
+  // An ACTIVE law whose metabolite has no finite native bound also falls
+  // back (its kinetic cap cannot be expressed as an LP bound there).
   if (!BMXChemistry::fba_parametric || BMXChemistry::fba_force_solve ||
-      !s_parametric_ok || !limit_known) {
+      !s_parametric_ok || !glucose_limit_known ||
+      (!BMXChemistry::fba_nh4_uptake_none && !nh4_limit_known)) {
     return solve_and_account(particle, time, dt, glucose_uptake_limit,
-                             glucose_lp_bound, "");
+                             lp_bound_overrides, "");
   }
 
-  const double u = glucose_uptake_limit;
-  if (u <= s_infeasible_below) {
-    // Feasibility is monotone in u for this LP family (lowering the
-    // uptake bound only shrinks the feasible box), so a failed solve at
-    // u* condemns everything below it.
-    static bool s_infeasible_warned = false;
-    if (!s_infeasible_warned) {
-      amrex::Print() << "FBA LP infeasible for glucose uptake limits <= "
-                     << s_infeasible_below
-                     << "; reporting zero growth and exchange there"
-                     << std::endl;
-      s_infeasible_warned = true;
+  // Active-param limit vector, registry order (glucose first, then NH4;
+  // see rebuild_param_registry).
+  std::vector<double> u_vec;
+  u_vec.reserve(s_param_indices.size());
+  for (const int reaction_index : s_param_indices) {
+    if (reaction_index == s_glucose_exchange_index) {
+      u_vec.push_back(glucose_uptake_limit);
+    } else if (reaction_index == s_nh4_exchange_index) {
+      u_vec.push_back(nh4_uptake_limit);
     }
-    return {0.0, 0.0};
+  }
+
+  if (!u_vec.empty()) {
+    for (const auto& bad : s_infeasible_points) {
+      bool dominated = true;
+      for (std::size_t j = 0; j < bad.size(); ++j) {
+        if (!(u_vec[j] <= bad[j])) {
+          dominated = false;
+          break;
+        }
+      }
+      if (dominated) {
+        static bool s_infeasible_warned = false;
+        if (!s_infeasible_warned) {
+          amrex::Print() << "FBA LP infeasible at or below a previously failed"
+                            " uptake point; reporting zero growth and exchange"
+                            " there" << std::endl;
+          s_infeasible_warned = true;
+        }
+        return {0.0, 0.0, 0.0};
+      }
+    }
   }
 
   if (s_zero_dim_ok) {
@@ -2446,11 +2545,9 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
                            s_zero_dim_flux_by_id);
     }
     return {static_cast<Real>(s_zero_dim_solution.objective),
-            static_cast<Real>(s_zero_dim_solution.glucose_exchange)};
+            static_cast<Real>(s_zero_dim_solution.glucose_exchange),
+            static_cast<Real>(s_zero_dim_solution.nh4_exchange)};
   }
-
-  // Active param vector (D2: the glucose limit alone; D3 appends NH4).
-  const std::vector<double> u_vec = {u};
 
   const FbaRegion* region = find_region(u_vec);
   if (region != nullptr && u_vec == region->u_anchor) {
@@ -2473,7 +2570,8 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
                            region->flux_by_id);
     }
     return {static_cast<Real>(region->obj_line),
-            static_cast<Real>(region->glc_line)};
+            static_cast<Real>(region->glc_line),
+            static_cast<Real>(region->nh4_line)};
   }
 
   if (region != nullptr) {
@@ -2492,10 +2590,12 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
     std::vector<double> t(kk);
     double mu_value = region->obj_line;
     double glc_value = region->glc_line;
+    double nh4_value = region->nh4_line;
     for (std::size_t j = 0; j < kk; ++j) {
       t[j] = u_vec[j] - region->u_anchor[j];
       mu_value += t[j] * region->w_obj[j];
       glc_value += t[j] * region->w_glc[j];
+      nh4_value += t[j] * region->w_nh4[j];
     }
     accumulate_exchange_ledger_fn(
       region->ledger_nnz, particle.volume, dt,
@@ -2521,15 +2621,19 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
                            particle.a_in, particle.a_out, glucose_uptake_limit,
                            mu_value, mu_value, flux_by_id);
     }
-    return {static_cast<Real>(mu_value), static_cast<Real>(glc_value)};
+    return {static_cast<Real>(mu_value), static_cast<Real>(glc_value),
+            static_cast<Real>(nh4_value)};
   }
 
   // Repair: outside the atlas -- one real solve, then try to extend.
   // The per-event line is the atlas-health tripwire (plan: log coverage
   // misses + repair rate every run); repairs are rare by design.
   ++s_repair_count;
-  amrex::Print() << "FBA parametric: coverage miss at u=" << u
-                 << " (repair #" << s_repair_count << ")" << std::endl;
+  amrex::Print() << "FBA parametric: coverage miss at u=[";
+  for (std::size_t j = 0; j < u_vec.size(); ++j) {
+    amrex::Print() << (j ? ", " : "") << u_vec[j];
+  }
+  amrex::Print() << "] (repair #" << s_repair_count << ")" << std::endl;
   if (BMXChemistry::fba_debug) {
     amrex::Print() << "FBA A/C check (parametric repair) A_in=" << particle.a_in
                    << " A_out=" << particle.a_out
@@ -2540,11 +2644,27 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
   }
   FbaSolution solution = solve_lp_at_bounds(u_vec);
   if (!solution.optimal) {
-    s_infeasible_below = std::max(s_infeasible_below, u);
-    return {0.0, 0.0};  // helper printed the failure
+    // Record the failed point (feasibility is monotone in every u_j), and
+    // drop any previously recorded points it dominates.
+    s_infeasible_points.erase(
+      std::remove_if(s_infeasible_points.begin(), s_infeasible_points.end(),
+                     [&u_vec](const std::vector<double>& p) {
+                       if (p.size() != u_vec.size()) {
+                         return false;
+                       }
+                       for (std::size_t j = 0; j < u_vec.size(); ++j) {
+                         if (!(p[j] <= u_vec[j])) {
+                           return false;
+                         }
+                       }
+                       return true;
+                     }),
+      s_infeasible_points.end());
+    s_infeasible_points.push_back(u_vec);
+    return {0.0, 0.0, 0.0};  // helper printed the failure
   }
   if (!solution.finite) {
-    return {0.0, 0.0};  // helper printed the warning
+    return {0.0, 0.0, 0.0};  // helper printed the warning
   }
   {
     std::unordered_map<std::string, double> flux_by_id;
@@ -2556,7 +2676,8 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
   }
   extend_atlas(solution, u_vec);
   return {static_cast<Real>(solution.objective),
-          static_cast<Real>(solution.glucose_exchange)};
+          static_cast<Real>(solution.glucose_exchange),
+          static_cast<Real>(solution.nh4_exchange)};
 #else
   amrex::Abort("BMX was built without OR-Tools support but use_fba_growth is enabled");
 #endif

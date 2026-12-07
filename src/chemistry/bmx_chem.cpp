@@ -42,6 +42,9 @@ amrex::Real BMXChemistry::fba_transfer_rate = 0.0;
 amrex::Real BMXChemistry::fba_monod_K = 0.0;
 amrex::Real BMXChemistry::fba_v_max = 0.0;
 amrex::Real BMXChemistry::fba_glucose_uptake_bound = -1.0;
+bool BMXChemistry::fba_nh4_uptake_none = true;
+amrex::Real BMXChemistry::fba_nh4_transfer_rate = 0.0;
+amrex::Real BMXChemistry::fba_nh4_uptake_bound = -1.0;
 bool BMXChemistry::fba_parametric = true;
 bool BMXChemistry::fba_force_solve = false;
 bool BMXChemistry::fba_pfba = true;
@@ -79,11 +82,12 @@ BMXChemistry::BMXChemistry()
 {
   p_num_species = NUM_CHEM_COMPONENTS;
   p_num_ivals = 0;
-  // 3*N covers concentrations + buffers + mesh increments; +2 for the
-  // FBA glucose-coupling slots (fba_dglucose, fba_glucose_exchange_flux).
-  // copyChildParameters copies p_num_reals + realIdx::count - 1 reals, so
-  // split/fusion propagate the new slots correctly.
-  p_num_reals = 3*p_num_species + 2;
+  // 3*N covers concentrations + buffers + mesh increments; +4 for the FBA
+  // coupling slots (glucose: fba_dglucose, fba_glucose_exchange_flux;
+  // NH4: fba_dnh4, fba_nh4_exchange_flux). copyChildParameters copies
+  // p_num_reals + realIdx::count - 1 reals, so split/fusion propagate the
+  // new slots correctly.
+  p_num_reals = 3*p_num_species + 4;
   p_num_ints = 0;
   p_inc_offset = 2*p_num_species;
   p_verbose = false;
@@ -190,6 +194,31 @@ void BMXChemistry::setParams(const char* /*file*/)
   // bound (mmol/gDW/hr, positive = uptake magnitude). Negative (default)
   // leaves the SBML native bound in place.
   pp.query("fba_glucose_uptake_bound", fba_glucose_uptake_bound);
+
+  // NH4+ mesh coupling (mesh slot 4, species "F" relabeled "N"). Default
+  // "none": the LP's NH4 exchange keeps its native SBML bound and nothing
+  // is coupled to the mesh (bit-identical legacy behavior). "linear"
+  // applies the same membrane-transfer law as glucose with its own rate.
+  std::string fba_nh4_uptake_law = "none";
+  pp.query("fba_nh4_uptake_law", fba_nh4_uptake_law);
+  fba_nh4_uptake_none = true;
+  if (fba_nh4_uptake_law == "linear") {
+    fba_nh4_uptake_none = false;
+    // No implicit inheritance from the glucose transfer rate: an active
+    // NH4 law must state its own.
+    fba_nh4_transfer_rate = 0.0;
+    pp.query("fba_nh4_transfer_rate", fba_nh4_transfer_rate);
+    if (fba_nh4_transfer_rate <= 0.0) {
+      amrex::Abort("chem_species.fba_nh4_transfer_rate must be set (> 0) when fba_nh4_uptake_law = linear");
+    }
+  } else if (fba_nh4_uptake_law != "none") {
+    amrex::Abort("chem_species.fba_nh4_uptake_law must be \"linear\" or \"none\"");
+  }
+
+  // Optional override of the SBML model's native NH4 exchange uptake bound
+  // (mmol/gDW/hr, positive = uptake magnitude). Negative (default) leaves
+  // the SBML native bound in place.
+  pp.query("fba_nh4_uptake_bound", fba_nh4_uptake_bound);
 
   // Bounds-parametric LP cache flags (see bmx_fba.cpp FbaRegion notes).
   pp.query("fba_parametric", fba_parametric);

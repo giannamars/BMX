@@ -17,7 +17,12 @@
  * defined in the realIdx and intIdx enumerations, plus the number of
  * variables in the undefined blocks */
 #define NUM_CHEM_COMPONENTS 5
-#define MAX_CHEM_REAL_VAR 28 + 3*NUM_CHEM_COMPONENTS + 2
+// 3*N covers concentrations + buffers + mesh increments; +4 for the FBA
+// coupling slots (glucose: fba_dglucose, fba_glucose_exchange_flux;
+// NH4: fba_dnh4, fba_nh4_exchange_flux). NOTE: this grew the particle
+// real block (45 -> 47 with N = 5); checkpoints written by earlier
+// builds are NOT restartable with this one (precedent: 43 -> 45).
+#define MAX_CHEM_REAL_VAR 28 + 3*NUM_CHEM_COMPONENTS + 4
 #define MAX_CHEM_INT_VAR 35
 
 using amrex::Real;
@@ -80,15 +85,19 @@ struct realIdx
   static constexpr int fba_mu = first_data + 2*NUM_CHEM_COMPONENTS - 2;
   static constexpr int abc_dvdt = first_data + 2*NUM_CHEM_COMPONENTS - 1;
 
-  // FBA-mesh glucose coupling slots. These live AFTER the concentration
+  // FBA-mesh coupling slots. These live AFTER the concentration
   // increment block (first_data + 2*N .. first_data + 3*N - 1), which is the
   // range deposited to the mesh by bmx_calc_txfr_fluid, so they must not
-  // overlap it. fba_dglucose is the SIGNED net moles removed from the medium
-  // this step (positive = uptake, negative = secretion back to the medium);
-  // fba_glucose_exchange_flux is the signed specific exchange in mmol/gDW/hr.
+  // overlap it. fba_dglucose / fba_dnh4 are the SIGNED net moles removed
+  // from the medium this step (positive = uptake, negative = secretion
+  // back to the medium); fba_glucose_exchange_flux / fba_nh4_exchange_flux
+  // are the signed specific exchanges in mmol/gDW/hr.
   static constexpr int fba_dglucose = first_data + 3*NUM_CHEM_COMPONENTS;
   static constexpr int fba_glucose_exchange_flux =
     first_data + 3*NUM_CHEM_COMPONENTS + 1;
+  static constexpr int fba_dnh4 = first_data + 3*NUM_CHEM_COMPONENTS + 2;
+  static constexpr int fba_nh4_exchange_flux =
+    first_data + 3*NUM_CHEM_COMPONENTS + 3;
 };
 
 /**
@@ -292,6 +301,20 @@ class BMXChemistry
   // uptake (mmol/gDW/hr). Required when fba_uptake_is_monod = 1.
   static Real fba_monod_K;
   static Real fba_v_max;
+
+  // NH4+ mesh coupling (mesh slot 4). "none" (default) leaves the LP's
+  // native NH4 exchange bound in place and couples nothing to the mesh
+  // (bit-identical legacy behavior); "linear" caps NH4 uptake at
+  // fba_nh4_transfer_rate [cm/s] * area * [NH4] like the glucose law.
+  // No Monod variant for NH4. The transfer rate must be given explicitly
+  // when the linear law is active (no inheritance from the glucose k1).
+  static bool fba_nh4_uptake_none;
+  static Real fba_nh4_transfer_rate;
+
+  // Optional override of the NH4 exchange uptake bound (mmol/gDW/hr,
+  // positive = uptake magnitude). < 0 (default) leaves the SBML native
+  // bound in place.
+  static Real fba_nh4_uptake_bound;
 
   // Cell dry-weight density (g/cm3) converting specific fluxes to moles.
   static Real fba_gdw_density;

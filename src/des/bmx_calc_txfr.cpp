@@ -91,11 +91,15 @@ bmx::bmx_limit_chem_rhs (Real /*dt*/)
   // Net signed FBA transfer carried by the particles this step (positive =
   // net uptake from the medium). Collected here, BEFORE the DEM step:
   // split/fusion events during DEM evolution would otherwise double-count
-  // particles.
+  // particles. Glucose and NH4 (the two FBA-coupled mesh species) are
+  // accounted separately.
   m_fba_step_uptake_mol = pc->computeParticleSum(realIdx::fba_dglucose);
   m_fba_cum_uptake_mol += m_fba_step_uptake_mol;
+  m_fba_step_uptake_nh4_mol = pc->computeParticleSum(realIdx::fba_dnh4);
+  m_fba_cum_uptake_nh4_mol += m_fba_step_uptake_nh4_mol;
 
   Real applied_sink_mol = 0.0; // per-rank partial
+  Real applied_sink_nh4_mol = 0.0; // per-rank partial
 
   for (int lev = 0; lev <= finest_level; lev++) {
     Real grid_vol = (geom[lev].CellSize(0))*(geom[lev].CellSize(1))*(geom[lev].CellSize(2));
@@ -134,17 +138,23 @@ bmx::bmx_limit_chem_rhs (Real /*dt*/)
       Array4<Real const> const&  X_k_arr  = ld.X_k->const_array(mfi);
       Array4<Real const> const&   vf_arr  = ld.vf_n->const_array(mfi);
 
-      // Clamp sinks in place: a cell may lose at most 99.9% of the glucose
-      // moles it currently contains (the margin avoids negative X_k from
-      // roundoff in the subsequent add-back). Secretion sources (positive
-      // X_rhs) pass through unclamped.
+      // Clamp sinks in place: a cell may lose at most 99.9% of the moles
+      // of an FBA-coupled species (glucose, mesh slot 0; NH4, mesh slot
+      // NUM_CHEM_COMPONENTS-1) it currently contains (the margin avoids
+      // negative X_k from roundoff in the subsequent add-back). Secretion
+      // sources (positive X_rhs) pass through unclamped. The other mesh
+      // components (B/C/D/E) are driven by the ABC network, not the FBA
+      // exchange, and are left alone.
       ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k) noexcept
       {
-        const Real rhs = X_rhs_arr(i,j,k,0);
-        if (rhs < 0.0) {
-          const Real available = X_k_arr(i,j,k,0) * vf_arr(i,j,k) * grid_vol;
-          const Real bound = -Real(0.999) * available;
-          if (rhs < bound) X_rhs_arr(i,j,k,0) = bound;
+        for (int cn = 0; cn < 2; ++cn) {
+          const int n = (cn == 0) ? 0 : (NUM_CHEM_COMPONENTS - 1);
+          const Real rhs = X_rhs_arr(i,j,k,n);
+          if (rhs < 0.0) {
+            const Real available = X_k_arr(i,j,k,n) * vf_arr(i,j,k) * grid_vol;
+            const Real bound = -Real(0.999) * available;
+            if (rhs < bound) X_rhs_arr(i,j,k,n) = bound;
+          }
         }
       });
     }
@@ -162,11 +172,31 @@ bmx::bmx_limit_chem_rhs (Real /*dt*/)
         });
         return s;
       });
+    // NOTE: the second ReduceSum argument is the GHOST-CELL width, not a
+    // component (the component is selected inside the lambda below). With
+    // X_rhs allocated at nghost = 1, any value > 1 here reads past the fab
+    // allocation. Keep 0: the applied sink is defined on valid cells (the
+    // covered-mask zeroing above already prevents fine/coarse double count).
+    applied_sink_nh4_mol += amrex::ReduceSum(*ld.X_rhs, 0,
+      [] AMREX_GPU_HOST_DEVICE (Box const& l_bx,
+                                Array4<Real const> const& rhs_a) -> Real
+      {
+        Real s = Real(0.0);
+        amrex::Loop(l_bx, [rhs_a,&s] (int i, int j, int k) noexcept
+        {
+          const Real rhs = rhs_a(i,j,k,NUM_CHEM_COMPONENTS - 1);
+          if (rhs < Real(0.0)) s -= rhs;
+        });
+        return s;
+      });
   }
 
   ParallelDescriptor::ReduceRealSum(applied_sink_mol);
   m_step_applied_sink_mol = applied_sink_mol;
   m_cum_applied_sink_mol += applied_sink_mol;
+  ParallelDescriptor::ReduceRealSum(applied_sink_nh4_mol);
+  m_step_applied_sink_nh4_mol = applied_sink_nh4_mol;
+  m_cum_applied_sink_nh4_mol += applied_sink_nh4_mol;
 }
 
 /**
@@ -408,53 +438,78 @@ bmx::bmx_calc_txfr_particle (Real time, Real dt)
 
 #ifdef NEW_CHEM
         const bool use_fba_growth = BMXChemistry::use_fba_growth;
+        // NH4 couples to the mesh only when its uptake law is active; with
+        // law = none the LP's native NH4 exchange is still REPORTED (see
+        // FbaResult) but nothing is deposited.
+        const bool nh4_coupled = !BMXChemistry::fba_nh4_uptake_none;
         if (use_fba_growth && np > 0) {
           Gpu::DeviceVector<BMXFBA::ParticleInput> inputs(np);
           auto* input = inputs.data();
           amrex::ParallelFor(np, [=] AMREX_GPU_DEVICE (int pid) noexcept {
             const auto& particle = pstruct[pid];
-            Real a_out;
+            // Local concentrations at the particle: glucose is mesh slot 0,
+            // NH4 the last slot (NUM_CHEM_COMPONENTS-1). The interp helpers
+            // always start at component 0, so interpolate the whole block
+            // once and pick both values out (byte-identical per-component
+            // arithmetic to interpolating slot 0 alone).
+            Real cnc_out[NUM_CHEM_COMPONENTS];
             if (l_cnc_deposition_scheme == 0) {
-              one_to_one_interp(particle.pos(), &a_out, interp_array, plo, dxi, 1);
+              one_to_one_interp(particle.pos(), cnc_out, interp_array, plo, dxi,
+                                NUM_CHEM_COMPONENTS);
             } else {
-              trilinear_interp(particle.pos(), &a_out, interp_array, plo, dxi, 1);
+              trilinear_interp(particle.pos(), cnc_out, interp_array, plo, dxi,
+                               NUM_CHEM_COMPONENTS);
             }
             input[pid] = {particle.rdata(realIdx::area), particle.rdata(realIdx::vol),
-                          particle.rdata(realIdx::first_data), a_out,
+                          particle.rdata(realIdx::first_data), cnc_out[0],
+                          cnc_out[NUM_CHEM_COMPONENTS - 1],
                           particle.idata(intIdx::cell_type), particle.idata(intIdx::id)};
           });
           Gpu::HostVector<BMXFBA::ParticleInput> host_inputs(np);
           Gpu::copy(Gpu::deviceToHost, inputs.begin(), inputs.end(), host_inputs.begin());
           Gpu::HostVector<BMXFBA::FbaResult> host_results(np);
           Gpu::HostVector<Real> host_moles(np);
+          Gpu::HostVector<Real> host_moles_nh4(np);
           for (int pid = 0; pid < np; ++pid) {
             host_results[pid] = BMXFBA::compute_fba_growth(host_inputs[pid], time, dt);
             // Convert the signed specific exchange (mmol/gDW/hr, positive =
             // uptake) into SIGNED moles removed from the medium over this
             // step: mmol -> mol (1e-3), times cell dry mass (gDW), times
             // step length in hours. Negative values (secretion) return
-            // glucose to the medium.
+            // the metabolite to the medium. NH4 moles are zero unless the
+            // NH4 uptake law is active.
             const Real mass_gdw = host_inputs[pid].volume * BMXChemistry::fba_gdw_density;
             host_moles[pid] = host_results[pid].glucose_exchange_mmol_gdw_hr
                               * Real(1.0e-3) * mass_gdw * (dt / Real(3600.0));
+            host_moles_nh4[pid] = nh4_coupled
+              ? host_results[pid].nh4_exchange_mmol_gdw_hr
+                * Real(1.0e-3) * mass_gdw * (dt / Real(3600.0))
+              : Real(0.0);
             if (BMXChemistry::fba_debug) {
               amrex::Print() << "FBA mu particle " << host_inputs[pid].particle_id
                              << " cell_type " << host_inputs[pid].cell_type
                              << " mu_hr " << host_results[pid].mu_hr
                              << " glucose_exchange " << host_results[pid].glucose_exchange_mmol_gdw_hr
-                             << " dglucose_mol " << host_moles[pid] << std::endl;
+                             << " dglucose_mol " << host_moles[pid]
+                             << " nh4_exchange " << host_results[pid].nh4_exchange_mmol_gdw_hr
+                             << " dnh4_mol " << host_moles_nh4[pid] << std::endl;
             }
           }
           Gpu::DeviceVector<BMXFBA::FbaResult> results(np);
           Gpu::DeviceVector<Real> moles(np);
+          Gpu::DeviceVector<Real> moles_nh4(np);
           Gpu::copy(Gpu::hostToDevice, host_results.begin(), host_results.end(), results.begin());
           Gpu::copy(Gpu::hostToDevice, host_moles.begin(), host_moles.end(), moles.begin());
+          Gpu::copy(Gpu::hostToDevice, host_moles_nh4.begin(), host_moles_nh4.end(), moles_nh4.begin());
           const BMXFBA::FbaResult* rate = results.data();
           const Real* dmoles = moles.data();
+          const Real* dmoles_nh4 = moles_nh4.data();
           amrex::ParallelFor(np, [=] AMREX_GPU_DEVICE (int pid) noexcept {
             pstruct[pid].rdata(realIdx::fba_mu) = rate[pid].mu_hr;
             pstruct[pid].rdata(realIdx::fba_glucose_exchange_flux) = rate[pid].glucose_exchange_mmol_gdw_hr;
             pstruct[pid].rdata(realIdx::fba_dglucose) = dmoles[pid];
+            pstruct[pid].rdata(realIdx::fba_nh4_exchange_flux) = rate[pid].nh4_exchange_mmol_gdw_hr;
+            pstruct[pid].rdata(realIdx::fba_dnh4) = dmoles_nh4[pid];
           });
           Gpu::streamSynchronize();
         }
