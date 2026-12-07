@@ -684,6 +684,16 @@ namespace
     // optimal face).
     std::vector<int> stage1_status;
     std::vector<double> stage1_reduced_cost;
+    // Final-stage certificate data for the k-D region admission (D2): the
+    // lexicographic stage that produced the returned fluxes (1 plain FBA,
+    // 2 pFBA, 3 tie-break), that stage's optimal objective value, and the
+    // final stage's reduced costs of the parametric exchange columns (in
+    // s_param_indices order). manylp certifies the final basis with the
+    // final objective; the region build compares the affine map's
+    // objective slopes against these anchor duals.
+    int final_stage = 1;
+    double objective_final = 0.0;
+    std::vector<double> param_reduced_cost_final;
   };
 
   // ---------------------------------------------------------------------
@@ -707,6 +717,17 @@ namespace
     // Top 53 bits -> [0,1) -> [-1,1), matching manylp's weight range.
     return static_cast<double>(z >> 11) * (2.0 / 9007199254740992.0) - 1.0;
   }
+
+  // Active parametric dimensions, in registry order: reaction indices of
+  // the coupled exchanges whose uptake law is not "none". D2 couples
+  // glucose only; D3 appends NH4 (mesh slot 4). Zero active dims (all
+  // laws "none") is a valid state: the LP is then constant and the
+  // single stored anchor solve serves every call (defect D9: active-dim
+  // awareness from day one). Declared here because the solve and
+  // canonicalization machinery below captures per-param certificate
+  // duals in this order. Filled by rebuild_param_registry() at init;
+  // empty until then.
+  std::vector<int> s_param_indices;
 
   // ---------------------------------------------------------------------
   // Lexicographic canonicalization (stages 2 and 3), following manylp
@@ -898,6 +919,18 @@ namespace
       pfba_fluxes[reaction_index] = flux_variables[reaction_index]->solution_value();
     }
 
+    // Stage-2 certificate data, used as the final-stage duals if the
+    // tie-break stage below falls back. Read BEFORE the stage-2 fixing
+    // pass: the first SetBounds desynchronizes the solver's solution
+    // (same trap as the column snapshot below).
+    solution.final_stage = 2;
+    solution.objective_final = objective->Value();
+    solution.param_reduced_cost_final.assign(s_param_indices.size(), 0.0);
+    for (std::size_t j = 0; j < s_param_indices.size(); ++j) {
+      solution.param_reduced_cost_final[j] =
+        flux_variables[s_param_indices[j]]->reduced_cost();
+    }
+
     // Stage-2 reduced-cost fixing: carve out the exact L1-optimal face.
     // Every column participates (originals and split parts), matching
     // manylp's fixing over all augmented columns.
@@ -984,6 +1017,15 @@ namespace
       for (std::size_t reaction_index = 0; reaction_index < cache.reactions.size(); ++reaction_index) {
         solution.fluxes[reaction_index] = flux_variables[reaction_index]->solution_value();
       }
+      // Stage-3 certificate data: the tie-break vertex is the returned
+      // one, so its own objective value and param-column duals are the
+      // final-stage certificate.
+      solution.final_stage = 3;
+      solution.objective_final = objective->Value();
+      for (std::size_t j = 0; j < s_param_indices.size(); ++j) {
+        solution.param_reduced_cost_final[j] =
+          flux_variables[s_param_indices[j]]->reduced_cost();
+      }
     }
     if (s_glucose_exchange_index >= 0) {
       solution.glucose_exchange = -solution.fluxes[s_glucose_exchange_index];
@@ -998,8 +1040,39 @@ namespace
   // reproduces the reaction-ascending SetCoefficient sequence of the
   // nested scan it replaces while dropping its O(n_metabolites x
   // n_reactions) cost.
+  // Solve the FBA LP with a subset of exchange variables' lower bounds
+  // overridden. Two wrappers below provide the historical single-glucose
+  // signature and the k-D vector signature used by the parametric atlas
+  // (probe and validation solves); the variable-creation order in the LP
+  // build is unchanged, so every LP is bit-identical to the pre-D2 build
+  // for the same bounds.
+  FbaSolution
+  solve_lp_at_bounds(const std::vector<std::pair<int, double>>& overrides);
   FbaSolution
   solve_lp_at_bound(double glucose_lower_bound)
+  {
+    std::vector<std::pair<int, double>> overrides;
+    if (s_glucose_exchange_index >= 0) {
+      overrides.emplace_back(s_glucose_exchange_index, glucose_lower_bound);
+    }
+    return solve_lp_at_bounds(overrides);
+  }
+
+  // k-D variant: one override per active parametric exchange, bound
+  // -u_j (u_j = the param's effective uptake limit, positive).
+  FbaSolution
+  solve_lp_at_bounds(const std::vector<double>& u)
+  {
+    std::vector<std::pair<int, double>> overrides;
+    overrides.reserve(u.size());
+    for (std::size_t j = 0; j < u.size() && j < s_param_indices.size(); ++j) {
+      overrides.emplace_back(s_param_indices[j], -u[j]);
+    }
+    return solve_lp_at_bounds(overrides);
+  }
+
+  FbaSolution
+  solve_lp_at_bounds(const std::vector<std::pair<int, double>>& overrides)
   {
     FbaSolution solution;
 
@@ -1016,8 +1089,10 @@ namespace
       double lower_bound = std::isfinite(reaction.lower_bound) ? reaction.lower_bound : -infinity;
       const double upper_bound = std::isfinite(reaction.upper_bound) ? reaction.upper_bound : infinity;
 
-      if (static_cast<int>(reaction_index) == s_glucose_exchange_index) {
-        lower_bound = glucose_lower_bound;
+      for (const auto& bound_override : overrides) {
+        if (static_cast<int>(reaction_index) == bound_override.first) {
+          lower_bound = bound_override.second;
+        }
       }
 
       flux_variables.push_back(solver.MakeNumVar(lower_bound, upper_bound, reaction.id));
@@ -1070,6 +1145,19 @@ namespace
       solution.stage1_reduced_cost.push_back(variable->reduced_cost());
     }
 
+    // Final-stage certificate defaults: with plain FBA (or before the
+    // canonicalization below advances the stage) the stage-1 solve IS the
+    // final stage, so the stage-1 objective value and param-column duals
+    // stand in. apply_lexicographic_canonicalization overwrites both on
+    // every stage it completes.
+    solution.final_stage = 1;
+    solution.objective_final = solution.objective;
+    solution.param_reduced_cost_final.reserve(s_param_indices.size());
+    for (const int param_index : s_param_indices) {
+      solution.param_reduced_cost_final.push_back(
+        solution.stage1_reduced_cost[param_index]);
+    }
+
     // Signed specific glucose exchange (mmol/gDW/hr): positive = net uptake
     // from the medium, negative = net secretion back into the medium. The
     // exchange reactions are written "met -->" so the LP flux sign is the
@@ -1084,10 +1172,23 @@ namespace
     // Lexicographic canonicalization (pFBA + unique-vertex tie-break):
     // re-solve for the canonical flux distribution at the optimum (see
     // apply_lexicographic_canonicalization). Overwrites the stage-1
-    // fluxes only; objective and glucose reduced cost stay stage-1 so
-    // the parametric certificate is unaffected, and the exchange ledger
-    // below sees the canonical fluxes.
+    // fluxes and the final-stage certificate data (objective and reduced
+    // cost stay stage-1 in solution.objective/glucose_reduced_cost so
+    // the biomass identity is unaffected); the exchange ledger below
+    // sees the canonical fluxes.
     if (BMXChemistry::fba_pfba && s_objective_reaction_indices.size() == 1) {
+      // The canonicalization LP must see the SAME glucose bound the
+      // stage-1 solve saw. Default = the native cached bound (the k=0
+      // path passes no overrides at all -- the LP sits at its native
+      // bounds); an explicit override wins.
+      double glucose_lower_bound = (s_glucose_exchange_index >= 0)
+        ? cache.reactions[s_glucose_exchange_index].lower_bound
+        : -infinity;
+      for (const auto& bound_override : overrides) {
+        if (bound_override.first == s_glucose_exchange_index) {
+          glucose_lower_bound = bound_override.second;
+        }
+      }
       apply_lexicographic_canonicalization(glucose_lower_bound, solution);
     }
 
@@ -1197,59 +1298,101 @@ namespace
   }
 
   // ---------------------------------------------------------------------
-  // Bounds-parametric LP cache (manylp-style, specialized to the single
-  // parameter this model exposes). The LP family here shares constraint
-  // matrix and objective; the ONLY bound that changes between calls is
-  // the glucose exchange lower bound -u (u = effective uptake limit).
-  // Certificate (basis-free): with the dual feasible at a solved anchor
-  // (dual feasibility is bounds-independent), weak duality gives
-  // z(u) <= d(u) = z_b - s_glc*(u - u_b) everywhere, while the secant
-  // flux line v(u) = v_a + (u - u_a)*w, wherever primal feasible, gives
-  // z(u) >= l(u) = z_a + (u - u_a)*w_obj. If w_obj == -s_glc the lines
-  // coincide and v(u) is optimal at every u where it is primal feasible;
-  // the certified interval is the exact scalar intersection of all
-  // reaction bound constraints along the line (S*v = 0 holds
-  // identically). Regions are built at init from a few probe solves and
-  // extended at runtime after repair solves; every certificate or
-  // validation failure falls back to per-call solves (never wrong
-  // answers, only slower).
+  // Bounds-parametric LP cache (manylp-style): certified k-D affine
+  // regions over the active coupled exchange bounds. The LP family here
+  // shares constraint matrix and objective; the only bounds that change
+  // between calls are the active params' exchange lower bounds -u_j
+  // (u_j = effective uptake limits, registry order = s_param_indices).
+  //
+  // Certificate (manylp's bound-only lemma, factorization-free): an
+  // optimal basis stays dual feasible when only bounds change, so the
+  // solution is affine in the bounds wherever it stays primal feasible.
+  // Per region we store the affine solution map (anchor flux vector plus
+  // chord slope columns from k axis probes, each through the full
+  // canonical pipeline) and certify it at admission with the ANCHOR's
+  // reduced costs: for every param j, the map's biomass-slope must equal
+  // the stage-1 dual slope and the map's final-stage-objective slope must
+  // equal the final stage's dual slope (both checks compare w + s
+  // against zero: for every stage, d(objective*)/du_j == -s_j for the
+  // MPSolver reduced cost s_j of a column whose lower bound is -u_j).
+  // Wherever the map is primal feasible it then reproduces the
+  // pipeline's answer -- membership is exact primal feasibility of the
+  // map (own-bound rows for the moving param bounds, support rows for
+  // the varying reactions, per-param domain box as a fast pre-filter).
+  // Regions are built at init by seeding and extended at runtime after
+  // repair solves; every certificate or validation failure falls back to
+  // per-call solves (never wrong answers, only slower).
   // ---------------------------------------------------------------------
   struct FbaRegion
   {
-    // Certified parameter interval [u_lo, u_hi] in uptake-limit space
-    // (u >= 0; u_hi may be +infinity).
-    double u_lo = 0.0;
-    double u_hi = 0.0;
-    // Affine map reference point (the anchor the line is stored at).
-    double u_line = 0.0;
-    double obj_line = 0.0;   // biomass objective at u_line (1/hr)
-    double glc_line = 0.0;   // signed glucose exchange at u_line (+ = uptake)
-    double w_obj = 0.0;      // d(objective)/du
-    double w_glc = 0.0;      // d(glucose exchange)/du
-    // Dense flux vector at u_line and slope, cache.reactions order.
+    // Anchor (the solve the map is stored at) and its certified box per
+    // active param: box_lo/box_hi form a conservative superset of the
+    // exact membership region (banded inequality projections), used only
+    // as a fast pre-filter -- the exact test is region_contains.
+    std::vector<double> u_anchor;  // k
+    std::vector<double> box_lo;    // k
+    std::vector<double> box_hi;    // k
+    // Affine map: v(u) = v_line + slopes*(u - u_anchor), row-major
+    // [n x k], slopes[i*k + j] = d(v_i)/d(u_j).
+    double obj_line = 0.0;   // biomass objective at the anchor (1/hr)
+    double glc_line = 0.0;   // signed glucose exchange at the anchor (+ = uptake)
+    double obj_final_line = 0.0;  // final-stage objective at the anchor
+    int final_stage = 1;     // stage that produced v_line (1|2|3)
+    std::vector<double> w_obj;   // k: d(objective)/d(u_j)
+    std::vector<double> w_glc;   // k: d(glucose exchange)/d(u_j)
+    // Dense flux vector at the anchor and slope columns, cache.reactions
+    // order.
     std::vector<double> v_line;
-    std::vector<double> w;
-    // Certificate: glucose reduced cost s_glc taken at fresh anchor
-    // u_cert; w_obj == -s_glc was verified at build time.
-    double s_glc = 0.0;
-    double u_cert = 0.0;
+    std::vector<double> slopes;  // n*k
+    // Certificate duals at the anchor, s_param_indices order: stage-1
+    // reduced costs (biomass identity) and final-stage reduced costs.
+    std::vector<double> s_primary;  // k
+    std::vector<double> s_final;    // k
+    // Exact membership rows: ascending cache.reactions indices outside
+    // the param set whose map value varies (max_j |slopes| > 1e-9).
+    // Off-support reactions are constant, hence feasible wherever the
+    // anchor is. Evaluated against the FIXED cache bounds; the k moving
+    // own-bound rows are handled separately in region_contains.
+    std::vector<int> support_rows;
     // Ledger support: ascending s_exchange_ids indices this region can
-    // produce nonzero values for (anchor nnz union supp(w) on
+    // produce nonzero values for (anchor nnz union supp(slopes) on
     // exchanges). The accumulator's 1e-12 re-check reduces the anchor
     // path to exactly the anchor's own nonzero set.
     std::vector<int> ledger_nnz;
     // flux_by_id at the anchor (built once) so the anchor fast path
     // reproduces the former cached path's debug CSV bytes exactly.
     std::unordered_map<std::string, double> flux_by_id;
+    // Bounded-pool bookkeeping (manylp: eviction = min(hits, last_used)).
+    long hits = 0;
+    long last_used = 0;
   };
 
-  // Certified regions sorted by u_lo; read-only after init except for
-  // extend_atlas (the call site is serial).
+  // Certified regions in build order (lookup = nearest anchor, then
+  // first membership match in this order); read-only after init except
+  // for extend_atlas (the call site is serial).
   std::vector<FbaRegion> s_regions;
   bool s_parametric_ok = false;
   // Largest u known infeasible (feasibility is monotone in u); -1 = none.
   double s_infeasible_below = -1.0;
-  constexpr int kMaxFbaRegions = 64;
+  // Admission floor per param: repair-time region admission skips its
+  // probe solves for any coordinate at or below its floor, where the
+  // certificate is not attainable (GLOP reduced-cost dust at tiny u;
+  // observed floor ~2e-4 for glucose). Repairs still solve and serve.
+  std::vector<double> s_admission_floor;
+  // Zero-dim store (k == 0): one anchor solve at the native bounds.
+  FbaSolution s_zero_dim_solution;
+  bool s_zero_dim_ok = false;
+  std::unordered_map<std::string, double> s_zero_dim_flux_by_id;
+  // Its exchange-ledger support (ascending s_exchange_ids indices with
+  // |flux| >= 1e-12 at the anchor; the LP is constant for k == 0, so
+  // this list is exact for the whole run).
+  std::vector<int> s_zero_dim_ledger;
+  // Diagnostics: monotone lookup counter (last_used stamps) and the
+  // running count of coverage-miss repairs (logged per event; the run's
+  // repair rate is the atlas-health tripwire).
+  long s_atlas_clock = 0;
+  long s_repair_count = 0;
+  constexpr int kMaxFbaRegions = 256;
 
   // Ledger accumulation for the region paths: walk the region's ledger
   // support and read each flux through flux_at(k) (k indexes
@@ -1273,136 +1416,254 @@ namespace
     }
   }
 
-  // Core region construction from an anchor (dense flux vector v_a at
-  // bound u_a, objective obj_a, signed glucose exchange glc_a) and a
-  // fresh solved anchor solution_b at u_b (carrying the glucose reduced
-  // cost used as the certificate). Returns false when the certificate
-  // fails (interior breakpoint between the anchors); the region is then
-  // not installed and callers fall back to per-call solves.
+  // Core region construction. Two anchor forms: a solved FbaSolution
+  // (seeding and repair admission -- its stage-1/final-stage param duals
+  // feed the certificate) and raw anchor data (the repair-path pairing
+  // fallback, whose anchor is an existing region's stored map). The
+  // probes are k full-pipeline solves at u_a + delta_j*e_j. Returns
+  // false when the certificate fails (an interior breakpoint between the
+  // anchor and a probe, or a fallback stage whose vertex the map does
+  // not reproduce); the region is then not installed and callers fall
+  // back to per-call solves.
   bool
-  build_region_core(const std::vector<double>& v_a,
-                    double obj_a, double glc_a, double u_a,
-                    const FbaSolution& solution_b, double u_b,
-                    FbaRegion& region)
+  build_region_core(const std::vector<double>& v_a, double obj_a, double glc_a,
+                    double obj_final_a, const std::vector<double>& s_primary_a,
+                    const std::vector<double>& s_final_a, int final_stage_a,
+                    const std::vector<double>& u_a, const std::vector<double>& delta,
+                    const std::vector<FbaSolution>& probes, FbaRegion& region);
+  bool
+  build_region_core(const FbaSolution& anchor, const std::vector<double>& u_a,
+                    const std::vector<double>& delta,
+                    const std::vector<FbaSolution>& probes, FbaRegion& region)
   {
-    const std::size_t n = cache.reactions.size();
-    if (v_a.size() != n || solution_b.fluxes.size() != n || u_b == u_a) {
+    const std::size_t k = s_param_indices.size();
+    if (anchor.param_reduced_cost_final.size() != k ||
+        anchor.stage1_reduced_cost.size() < cache.reactions.size()) {
       return false;
     }
+    std::vector<double> s_primary(k);
+    for (std::size_t j = 0; j < k; ++j) {
+      s_primary[j] = anchor.stage1_reduced_cost[s_param_indices[j]];
+    }
+    return build_region_core(anchor.fluxes, anchor.objective,
+                             anchor.glucose_exchange, anchor.objective_final,
+                             s_primary, anchor.param_reduced_cost_final,
+                             anchor.final_stage, u_a, delta, probes, region);
+  }
 
-    const double du = u_b - u_a;
-    region.u_line = u_a;
+  bool
+  build_region_core(const std::vector<double>& v_a, double obj_a, double glc_a,
+                    double obj_final_a, const std::vector<double>& s_primary_a,
+                    const std::vector<double>& s_final_a, int final_stage_a,
+                    const std::vector<double>& u_a, const std::vector<double>& delta,
+                    const std::vector<FbaSolution>& probes, FbaRegion& region)
+  {
+    const std::size_t k = s_param_indices.size();
+    const std::size_t n = cache.reactions.size();
+    if (k == 0 || u_a.size() != k || delta.size() != k || probes.size() != k ||
+        v_a.size() != n || s_primary_a.size() != k || s_final_a.size() != k) {
+      return false;
+    }
+    for (std::size_t j = 0; j < k; ++j) {
+      if (delta[j] == 0.0 || !std::isfinite(delta[j]) ||
+          !probes[j].optimal || !probes[j].finite ||
+          probes[j].fluxes.size() != n) {
+        return false;
+      }
+    }
+
+    region.u_anchor = u_a;
     region.obj_line = obj_a;
     region.glc_line = glc_a;
+    region.obj_final_line = obj_final_a;
+    region.final_stage = final_stage_a;
+    region.s_primary = s_primary_a;
+    region.s_final = s_final_a;
     region.v_line = v_a;
-    region.w.assign(n, 0.0);
-    for (std::size_t i = 0; i < n; ++i) {
-      region.w[i] = (solution_b.fluxes[i] - v_a[i]) / du;
-    }
-    region.w_obj = (solution_b.objective - obj_a) / du;
-    region.w_glc = (s_glucose_exchange_index >= 0)
-      ? -region.w[s_glucose_exchange_index] : 0.0;
-
-    // Certificate: the secant objective slope must equal the fresh
-    // anchor's dual slope. A mismatch means an interior breakpoint in
-    // the value function; the affine line is not certified.
-    region.s_glc = solution_b.glucose_reduced_cost;
-    region.u_cert = u_b;
-    const double dual_slope = -region.s_glc;
-    if (std::abs(region.w_obj - dual_slope) >
-        1.0e-6 * std::max(1.0, std::abs(region.w_obj))) {
-      return false;
-    }
-
-    // Certified interval: intersect the moving affine flux line with
-    // every reaction's bounds. Glucose's lower bound is the parameter
-    // itself (v_glc(u) = c0 + u*w_glc_var must satisfy -u <= v_glc(u)).
-    double u_lo = 0.0;
-    double u_hi = std::numeric_limits<double>::infinity();
-    for (std::size_t i = 0; i < n; ++i) {
-      const double wi = region.w[i];
-      if (static_cast<int>(i) == s_glucose_exchange_index) {
-        const double c0 = region.v_line[i] - u_a * wi;
-        const double wc = wi + 1.0;  // d(v_glc + u)/du
-        if (wc > 1.0e-12) {
-          u_lo = std::max(u_lo, -c0 / wc);
-        } else if (wc < -1.0e-12) {
-          u_hi = std::min(u_hi, -c0 / wc);
-        }
-        const double upper = cache.reactions[i].upper_bound;
-        if (std::isfinite(upper)) {
-          if (wi > 1.0e-12) {
-            u_hi = std::min(u_hi, u_a + (upper - region.v_line[i]) / wi);
-          } else if (wi < -1.0e-12) {
-            u_lo = std::max(u_lo, u_a + (upper - region.v_line[i]) / wi);
-          }
-        }
-        continue;
+    region.slopes.assign(n * k, 0.0);
+    region.w_obj.assign(k, 0.0);
+    region.w_glc.assign(k, 0.0);
+    for (std::size_t j = 0; j < k; ++j) {
+      for (std::size_t i = 0; i < n; ++i) {
+        region.slopes[i * k + j] = (probes[j].fluxes[i] - v_a[i]) / delta[j];
       }
-      if (std::abs(wi) <= 1.0e-9 && std::abs(region.v_line[i]) <= 1.0e-9) {
-        // Dust pair: the pFBA/vertex solution leaves reduced-cost dust
-        // (observed |v| <= ~4e-12) on reactions that are truly zero on the
-        // ray, and the dust pattern differs between anchors, which would
-        // clip every chord exactly at its anchor pair. Real fluxes sit
-        // orders of magnitude above this (top-flux scale / u0); skipping
-        // the pair can only mispredict a <=1e-9-scale flux by <=1e-9,
-        // far below the ledger's own 1e-12-reported entries' significance.
+      region.w_obj[j] = (probes[j].objective - obj_a) / delta[j];
+      region.w_glc[j] = (probes[j].glucose_exchange - glc_a) / delta[j];
+    }
+
+    // Certificate at the anchor (defect D3), both identities per param:
+    // (1) biomass -- the map's mu slope must equal the stage-1 dual
+    // slope (mu is what the mesh coupling consumes); (2) final stage --
+    // the map's chord slope of the final-stage objective must equal the
+    // final stage's dual slope (the returned vertex is the pipeline's
+    // answer). A mismatch means an interior breakpoint between the
+    // anchor and a probe; the region is not certified.
+    for (std::size_t j = 0; j < k; ++j) {
+      if (std::abs(region.w_obj[j] + s_primary_a[j]) >
+          1.0e-6 * std::max(1.0, std::abs(region.w_obj[j]))) {
+        return false;
+      }
+      if (final_stage_a >= 2) {
+        const double w_final =
+          (probes[j].objective_final - obj_final_a) / delta[j];
+        if (std::abs(w_final + s_final_a[j]) >
+            1.0e-6 * std::max(1.0, std::abs(w_final))) {
+          return false;
+        }
+      }
+    }
+
+    // Certified u-box per param (defect D2 walk details): a conservative
+    // superset of the exact k-D membership region -- every moving affine
+    // row projected onto each param's axis, worst-cased over the other
+    // params' full domain box, widened by the edge band, and clipped to
+    // the domain [0, u0_j]. At k == 1 the worst-case term is an empty
+    // sum and the projection reduces to the 1-D interval walk's
+    // arithmetic. The box is only a fast pre-filter; the exact test is
+    // region_contains below.
+    std::vector<double> u0(k);
+    for (std::size_t j = 0; j < k; ++j) {
+      u0[j] = -cache.reactions[s_param_indices[j]].lower_bound;
+    }
+    std::vector<double> box_lo(k, 0.0);
+    std::vector<double> box_hi(k, std::numeric_limits<double>::infinity());
+    // Project one half-space sum_i coeffs[i]*(u_i - u_a[i]) <op>= rhs
+    // (lower_side: >=, upper_side: <=) onto every axis. Constant rows
+    // are anchor-feasible, hence always feasible; dust rows (max_j
+    // |slopes| <= 1e-9 AND |anchor value| <= 1e-9) can only mispredict a
+    // <=1e-9-scale flux by <=1e-9 -- same rationale as the 1-D dust-pair
+    // skip, orders of magnitude below the ledger's 1e-12 reporting floor.
+    const auto project_halfspace = [&](const double* coeffs, double rhs,
+                                       bool lower_side) {
+      for (std::size_t j = 0; j < k; ++j) {
+        const double cj = coeffs[j];
+        if (!(std::abs(cj) > 1.0e-12)) {
+          // This axis cannot help satisfy the row; the exact membership
+          // test still evaluates the row at u.
+          continue;
+        }
+        double s_min = 0.0;
+        double s_max = 0.0;
+        for (std::size_t i = 0; i < k; ++i) {
+          if (i == j) {
+            continue;
+          }
+          const double lo = coeffs[i] * (0.0 - u_a[i]);
+          const double hi = coeffs[i] * (u0[i] - u_a[i]);
+          s_min += std::min(lo, hi);
+          s_max += std::max(lo, hi);
+        }
+        if (lower_side == (cj > 0.0)) {
+          // lower&&cj>0 or upper&&cj<0: a lower bound on u_j via s_max.
+          box_lo[j] = std::max(box_lo[j], u_a[j] + (rhs - s_max) / cj);
+        } else {
+          // lower&&cj<0 or upper&&cj>0: an upper bound on u_j via s_min.
+          box_hi[j] = std::min(box_hi[j], u_a[j] + (rhs - s_min) / cj);
+        }
+      }
+    };
+    // Own-bound rows, ALWAYS (defect D1): each param's exchange variable
+    // must respect its own moving lower bound -u_j (and its fixed upper
+    // bound). Generalizes the 1-D glucose special case wc = w + 1 to a
+    // half-space per param; these rows hold even when the variable's
+    // slope is zero (basic/slack case).
+    std::vector<double> own_coeffs(k);
+    for (std::size_t j = 0; j < k; ++j) {
+      const std::size_t own = s_param_indices[j];
+      for (std::size_t i = 0; i < k; ++i) {
+        own_coeffs[i] = region.slopes[own * k + i];
+      }
+      own_coeffs[j] += 1.0;  // d(v_own + u_j)/d(u_j)
+      project_halfspace(own_coeffs.data(), -region.v_line[own] - u_a[j], true);
+      const double upper = cache.reactions[own].upper_bound;
+      if (std::isfinite(upper)) {
+        project_halfspace(region.slopes.data() + own * k,
+                          upper - region.v_line[own], false);
+      }
+    }
+    // Support rows: every other reaction whose map value varies.
+    for (std::size_t i = 0; i < n; ++i) {
+      bool is_param = false;
+      double max_abs_slope = 0.0;
+      for (std::size_t j = 0; j < k; ++j) {
+        if (static_cast<int>(i) == s_param_indices[j]) {
+          is_param = true;
+        }
+        max_abs_slope = std::max(max_abs_slope,
+                                 std::abs(region.slopes[i * k + j]));
+      }
+      if (is_param || !(max_abs_slope > 1.0e-9)) {
         continue;
       }
       const double li = cache.reactions[i].lower_bound;
       const double ui = cache.reactions[i].upper_bound;
-      if (wi > 0.0) {
-        if (std::isfinite(li)) {
-          u_lo = std::max(u_lo, u_a + (li - region.v_line[i]) / wi);
-        }
-        if (std::isfinite(ui)) {
-          u_hi = std::min(u_hi, u_a + (ui - region.v_line[i]) / wi);
-        }
-      } else {
-        if (std::isfinite(li)) {
-          u_hi = std::min(u_hi, u_a + (li - region.v_line[i]) / wi);
-        }
-        if (std::isfinite(ui)) {
-          u_lo = std::max(u_lo, u_a + (ui - region.v_line[i]) / wi);
-        }
+      if (std::isfinite(li)) {
+        project_halfspace(region.slopes.data() + i * k,
+                          li - region.v_line[i], true);
+      }
+      if (std::isfinite(ui)) {
+        project_halfspace(region.slopes.data() + i * k,
+                          ui - region.v_line[i], false);
       }
     }
 
-    // Edge band: widen by ~1e-9 to absorb interval-arithmetic rounding;
-    // flux violations at the edges stay at numerical dust level. Leave
-    // an infinite side untouched.
-    const double band = 1.0e-9 * std::max(1.0, std::abs(u_a));
-    if (std::isfinite(u_lo)) {
-      u_lo -= band;
+    // Edge band: widen by ~1e-9·max(1,|u|) to absorb projection rounding;
+    // flux violations at the edges stay at numerical dust level. Then
+    // clip to the runtime query domain [0, u0_j] (u_j is always
+    // min(native bound, kinetic cap), never above the native bound).
+    for (std::size_t j = 0; j < k; ++j) {
+      const double band = 1.0e-9 * std::max(1.0, std::abs(u_a[j]));
+      if (std::isfinite(box_lo[j])) {
+        box_lo[j] -= band;
+      }
+      if (std::isfinite(box_hi[j])) {
+        box_hi[j] += band;
+      }
+      box_lo[j] = std::max(box_lo[j], 0.0);
+      if (std::isfinite(box_hi[j])) {
+        box_hi[j] = std::min(box_hi[j], u0[j]);
+      }
+      if (!(box_lo[j] <= box_hi[j])) {
+        return false;
+      }
     }
-    if (std::isfinite(u_hi)) {
-      u_hi += band;
-    }
-    if (!(u_lo <= u_hi)) {
-      return false;
-    }
-    // The atlas covers the runtime query domain u in [0, u0] (u is always
-    // min(native bound, kinetic cap), never above the native bound); clip a
-    // chord's feasible interval there so the atlas log stays meaningful.
-    if (s_glucose_exchange_index >= 0 && std::isfinite(u_hi)) {
-      u_hi = std::min(
-        u_hi, -cache.reactions[s_glucose_exchange_index].lower_bound);
-    }
-    region.u_lo = u_lo;
-    region.u_hi = u_hi;
+    region.box_lo = std::move(box_lo);
+    region.box_hi = std::move(box_hi);
 
-    // Ledger support: anchor's exchange nnz union supp(w) on exchanges,
-    // ascending.
+    // Exact membership rows (ascending cache.reactions indices): every
+    // non-param reaction whose map value varies. Off-support reactions
+    // are constant, hence feasible wherever the anchor is.
+    region.support_rows.clear();
+    for (std::size_t i = 0; i < n; ++i) {
+      bool is_param = false;
+      double max_abs_slope = 0.0;
+      for (std::size_t j = 0; j < k; ++j) {
+        if (static_cast<int>(i) == s_param_indices[j]) {
+          is_param = true;
+        }
+        max_abs_slope = std::max(max_abs_slope,
+                                 std::abs(region.slopes[i * k + j]));
+      }
+      if (!is_param && max_abs_slope > 1.0e-9) {
+        region.support_rows.push_back(static_cast<int>(i));
+      }
+    }
+
+    // Ledger support: anchor's exchange nnz union supp(slopes) on
+    // exchanges, ascending.
     region.ledger_nnz.clear();
     std::vector<int> anchor_nnz;
     std::vector<int> slope_supp;
-    for (std::size_t k = 0; k < s_exchange_indices.size(); ++k) {
-      const std::size_t reaction_index = s_exchange_indices[k];
+    for (std::size_t e = 0; e < s_exchange_indices.size(); ++e) {
+      const std::size_t reaction_index = s_exchange_indices[e];
       if (!(std::abs(v_a[reaction_index]) < 1.0e-12)) {
-        anchor_nnz.push_back(static_cast<int>(k));
+        anchor_nnz.push_back(static_cast<int>(e));
       }
-      if (region.w[reaction_index] != 0.0) {
-        slope_supp.push_back(static_cast<int>(k));
+      for (std::size_t j = 0; j < k; ++j) {
+        if (region.slopes[reaction_index * k + j] != 0.0) {
+          slope_supp.push_back(static_cast<int>(e));
+          break;
+        }
       }
     }
     region.ledger_nnz.reserve(anchor_nnz.size() + slope_supp.size());
@@ -1420,65 +1681,290 @@ namespace
     return true;
   }
 
-  // Insert a region keeping s_regions sorted by u_lo; skips regions
-  // fully contained in an existing one and enforces the atlas size cap.
+  // Exact membership (defect D15, manylp's policy): per-param box fast
+  // reject, then the k own-bound rows (each param's exchange value on
+  // its MOVING lower bound -u_j and fixed upper bound), then the support
+  // rows (varying reactions against their fixed bounds). Off-support
+  // reactions are constant, hence feasible wherever the anchor is.
+  bool
+  region_contains(const FbaRegion& region, const std::vector<double>& u)
+  {
+    const std::size_t k = s_param_indices.size();
+    if (u.size() != k || region.u_anchor.size() != k) {
+      return false;
+    }
+    for (std::size_t j = 0; j < k; ++j) {
+      if (!(u[j] >= region.box_lo[j] && u[j] <= region.box_hi[j])) {
+        return false;
+      }
+    }
+    for (std::size_t j = 0; j < k; ++j) {
+      const std::size_t own = s_param_indices[j];
+      double v_own = region.v_line[own];
+      double own_scale = 1.0 + std::abs(region.v_line[own]);
+      for (std::size_t i = 0; i < k; ++i) {
+        const double t_i = u[i] - region.u_anchor[i];
+        v_own += t_i * region.slopes[own * k + i];
+        own_scale += std::abs(t_i * region.slopes[own * k + i]);
+      }
+      // Dust tolerance: the row arithmetic carries ~1e-16-scale rounding
+      // (|t| up to u0, |s| up to O(10) -> ~1e-14 absolute), which must
+      // not reject a u the banded box already certified (observed:
+      // v_own + u_j = -4e-16 at u = 9.6e-5 with the exact test).
+      // Dust-scale violations sit ~1000x below the ledger's 1e-12
+      // reporting floor; genuine mispredictions are O(1)-scale.
+      const double own_tol = 1.0e-12 * own_scale;
+      if (!(v_own >= -u[j] - own_tol)) {
+        return false;
+      }
+      const double upper = cache.reactions[own].upper_bound;
+      if (std::isfinite(upper) && !(v_own <= upper + own_tol)) {
+        return false;
+      }
+    }
+    for (const int row : region.support_rows) {
+      double v = region.v_line[row];
+      double row_scale = 1.0 + std::abs(region.v_line[row]);
+      for (std::size_t j = 0; j < k; ++j) {
+        const double t_j = u[j] - region.u_anchor[j];
+        v += t_j * region.slopes[row * k + j];
+        row_scale += std::abs(t_j * region.slopes[row * k + j]);
+      }
+      const double row_tol = 1.0e-12 * row_scale;
+      if (v < cache.reactions[row].lower_bound - row_tol ||
+          v > cache.reactions[row].upper_bound + row_tol) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Insert a region in build order; skips an exact duplicate (same
+  // anchor AND same box -- the repair path can repropose an identical
+  // region for a repeated miss, but the pairing fallback legitimately
+  // reuses the nearest region's anchor with a WIDER box, which must be
+  // admitted). No containment merging: first membership match wins.
+  // Enforces the bounded pool with manylp's eviction (evict the region
+  // with the fewest hits, ties broken by oldest use).
   void
   add_region(FbaRegion&& region)
   {
     for (const auto& existing : s_regions) {
-      if (region.u_lo >= existing.u_lo && region.u_hi <= existing.u_hi) {
+      if (existing.u_anchor == region.u_anchor &&
+          existing.box_lo == region.box_lo &&
+          existing.box_hi == region.box_hi) {
         return;
       }
     }
-    if (s_regions.size() >= kMaxFbaRegions) {
-      static bool warned = false;
-      if (!warned) {
-        amrex::Print() << "FBA parametric atlas full (" << kMaxFbaRegions
-                       << " regions); further regions not stored" << std::endl;
-        warned = true;
-      }
-      return;
+    if (s_regions.size() >= static_cast<std::size_t>(kMaxFbaRegions)) {
+      const auto victim = std::min_element(
+        s_regions.begin(), s_regions.end(),
+        [](const FbaRegion& a, const FbaRegion& b) {
+          if (a.hits != b.hits) {
+            return a.hits < b.hits;
+          }
+          return a.last_used < b.last_used;
+        });
+      amrex::Print() << "FBA parametric atlas full (" << kMaxFbaRegions
+                     << " regions); evicting the least-used region"
+                     << std::endl;
+      s_regions.erase(victim);
     }
-    const auto insert_at = std::lower_bound(
-      s_regions.begin(), s_regions.end(), region.u_lo,
-      [](const FbaRegion& r, double value) { return r.u_lo < value; });
-    s_regions.insert(insert_at, std::move(region));
+    s_regions.push_back(std::move(region));
   }
 
-  // Region lookup: exact anchor hits first (the law=none production path
-  // always lands here), then interval membership (regions carry a 1e-9
-  // edge band).
+  // Region lookup (defect D15): try the region whose anchor is closest
+  // to u first (L2 distance on the param vector, normalized by each
+  // param's native bound), then a full scan in build order; the first
+  // membership match wins. Stamps hits/last_used for the eviction
+  // policy. Exact anchor hits fall out naturally: u == u_anchor always
+  // satisfies the rows.
   const FbaRegion*
-  find_region(double u)
+  find_region(const std::vector<double>& u)
   {
+    ++s_atlas_clock;
+    const std::size_t k = s_param_indices.size();
+    if (u.size() != k || k == 0) {
+      return nullptr;
+    }
+    const FbaRegion* nearest = nullptr;
+    double best = std::numeric_limits<double>::infinity();
     for (const auto& region : s_regions) {
-      if (u == region.u_line) {
-        return &region;
+      double d2 = 0.0;
+      for (std::size_t j = 0; j < k; ++j) {
+        const double native = -cache.reactions[s_param_indices[j]].lower_bound;
+        const double scaled = (u[j] - region.u_anchor[j]) / native;
+        d2 += scaled * scaled;
+      }
+      if (d2 < best) {
+        best = d2;
+        nearest = &region;
       }
     }
+    if (nearest != nullptr && region_contains(*nearest, u)) {
+      // Stamp through the non-const vector (nearest itself is const*).
+      const auto idx =
+        static_cast<std::size_t>(nearest - s_regions.data());
+      ++s_regions[idx].hits;
+      s_regions[idx].last_used = s_atlas_clock;
+      return &s_regions[idx];
+    }
     for (const auto& region : s_regions) {
-      if (u >= region.u_lo && u <= region.u_hi) {
+      if (region_contains(region, u)) {
+        ++s_regions[static_cast<std::size_t>(&region - s_regions.data())].hits;
+        s_regions[static_cast<std::size_t>(&region - s_regions.data())].last_used =
+          s_atlas_clock;
         return &region;
       }
     }
     return nullptr;
   }
 
-  // Runtime atlas extension after a repair solve: pair the fresh solve
-  // with the nearest existing region anchor and certify the region
-  // between them. Quietly does nothing when parametric mode is off or
-  // the certificate fails (the fresh solve already served this call).
-  void
-  extend_atlas(const FbaSolution& solution, double u)
+  // Diagonal validation (defect D17): a fresh canonical solve at the
+  // region's diagonal point u0 + 0.5*delta must agree with the affine
+  // map on mu and the signed glucose exchange -- the two values the mesh
+  // coupling consumes. Hard tolerance: 1e-9 relative, floored at 1e-8
+  // absolute. The floor exists because fresh GLOP solves overshoot the
+  // true optimum by up to ~4.5e-9 at tiny u (tolerance-abuse noise,
+  // quantified against HiGHS 1e-9/1e-10 in the D1 gate-2 investigation:
+  // the parametric map is the accurate side there, so a pure 1e-9
+  // relative test would reject every small-mu region on REFERENCE noise,
+  // not map error; genuine slope bugs produce O(mu)-scale deviations far
+  // above the floor). Deviations over the rest of the ledger support are
+  // logged as information (alternative optima on the free exchanges).
+  bool
+  validate_region(const FbaRegion& region, const std::vector<double>& delta)
   {
-    if (!s_parametric_ok || s_regions.empty() ||
-        s_regions.size() >= kMaxFbaRegions) {
+    const std::size_t k = s_param_indices.size();
+    std::vector<double> u_val(k);
+    for (std::size_t j = 0; j < k; ++j) {
+      u_val[j] = region.u_anchor[j] + 0.5 * delta[j];
+    }
+    const FbaSolution fresh = solve_lp_at_bounds(u_val);
+    if (!fresh.optimal || !fresh.finite) {
+      return false;
+    }
+    std::vector<double> t(k);
+    double mu_affine = region.obj_line;
+    double glc_affine = region.glc_line;
+    for (std::size_t j = 0; j < k; ++j) {
+      t[j] = u_val[j] - region.u_anchor[j];
+      mu_affine += t[j] * region.w_obj[j];
+      glc_affine += t[j] * region.w_glc[j];
+    }
+    const bool mu_ok =
+      std::abs(mu_affine - fresh.objective) <=
+      std::max(1.0e-9 * std::max(1.0, std::abs(fresh.objective)), 1.0e-8);
+    const bool glc_ok =
+      std::abs(glc_affine - fresh.glucose_exchange) <=
+      1.0e-9 * std::max(1.0, std::abs(fresh.glucose_exchange));
+    bool ok = mu_ok && glc_ok;
+    double max_dev = 0.0;
+    std::string max_dev_id;
+    for (const int e : region.ledger_nnz) {
+      const std::size_t r = s_exchange_indices[e];
+      double affine_e = region.v_line[r];
+      for (std::size_t j = 0; j < k; ++j) {
+        affine_e += t[j] * region.slopes[r * k + j];
+      }
+      const double dev = std::abs(affine_e - fresh.fluxes[r]);
+      if (dev > max_dev) {
+        max_dev = dev;
+        max_dev_id = s_exchange_ids[e];
+      }
+    }
+    amrex::Print() << "FBA parametric region validation at u=" << u_val[0]
+                   << ": " << (ok ? "PASS" : "FAIL")
+                   << " (max exchange dev " << max_dev;
+    if (!max_dev_id.empty()) {
+      amrex::Print() << " on " << max_dev_id;
+    }
+    amrex::Print() << ")" << std::endl;
+    return ok;
+  }
+
+  // Standard admission path: k axis probes from an anchor solution, each
+  // through the full canonical pipeline, then build + validate.
+  bool
+  admit_region(const FbaSolution& anchor_solution,
+               const std::vector<double>& u_anchor,
+               const std::vector<double>& delta, FbaRegion& region)
+  {
+    const std::size_t k = s_param_indices.size();
+    std::vector<FbaSolution> probes;
+    probes.reserve(k);
+    for (std::size_t j = 0; j < k; ++j) {
+      std::vector<double> u_probe = u_anchor;
+      u_probe[j] += delta[j];
+      probes.push_back(solve_lp_at_bounds(u_probe));
+      if (!probes.back().optimal || !probes.back().finite) {
+        return false;
+      }
+    }
+    if (!build_region_core(anchor_solution, u_anchor, delta, probes, region)) {
+      return false;
+    }
+    return validate_region(region, delta);
+  }
+
+  // Runtime atlas extension after a repair solve (defect D11): admit the
+  // fresh solve as a NEW anchor -- k axis probes from it (half-way
+  // toward zero), each through the full canonical pipeline, then the
+  // standard build+validate+insert path (k+1 canonical solves including
+  // the repair solve itself). On certificate or validation failure,
+  // fall back to pairing the fresh solve with the nearest existing
+  // region's anchor (the 1-D extend_atlas pattern; k == 1 only, where a
+  // two-point chord spans the single axis). Quietly does nothing when
+  // admission is not certifiable -- the fresh solve already served this
+  // call. Admission probes are skipped for any coordinate at or below
+  // its s_admission_floor (the certificate is not attainable there --
+  // GLOP reduced-cost dust at tiny u, observed floor ~2e-4 for glucose);
+  // the free pairing fallback still runs.
+  void
+  extend_atlas(const FbaSolution& solution, const std::vector<double>& u)
+  {
+    if (!s_parametric_ok || s_regions.size() >= static_cast<std::size_t>(kMaxFbaRegions)) {
+      return;
+    }
+    const std::size_t k = s_param_indices.size();
+    if (k == 0 || u.size() != k ||
+        solution.param_reduced_cost_final.size() != k) {
+      return;
+    }
+
+    bool below_floor = false;
+    for (std::size_t j = 0; j < k; ++j) {
+      if (u[j] <= s_admission_floor[j]) {
+        below_floor = true;
+      }
+    }
+    if (!below_floor) {
+      std::vector<double> delta(k);
+      for (std::size_t j = 0; j < k; ++j) {
+        delta[j] = -0.5 * u[j];  // probe half-way toward zero
+      }
+      FbaRegion region;
+      if (admit_region(solution, u, delta, region)) {
+        add_region(std::move(region));
+        return;
+      }
+      for (std::size_t j = 0; j < k; ++j) {
+        s_admission_floor[j] = std::max(s_admission_floor[j], u[j]);
+      }
+      amrex::Print() << "FBA parametric: region admission not certifiable at"
+                        " u=" << u[0] << "; skipping admission probes at or"
+                        " below this uptake (repairs still solve)" << std::endl;
+    }
+
+    // Pairing fallback with the nearest existing region's anchor. Only
+    // k == 1: in k-D a two-point chord does not span the remaining axes.
+    if (k != 1 || s_regions.empty()) {
       return;
     }
     const FbaRegion* nearest = nullptr;
     double best = std::numeric_limits<double>::infinity();
     for (const auto& region : s_regions) {
-      const double dist = std::abs(u - region.u_line);
+      const double dist = std::abs(u[0] - region.u_anchor[0]);
       if (dist < best) {
         best = dist;
         nearest = &region;
@@ -1489,16 +1975,37 @@ namespace
     }
     FbaRegion region;
     if (!build_region_core(nearest->v_line, nearest->obj_line,
-                           nearest->glc_line, nearest->u_line,
-                           solution, u, region)) {
+                           nearest->glc_line, nearest->obj_final_line,
+                           nearest->s_primary, nearest->s_final,
+                           nearest->final_stage, nearest->u_anchor,
+                           {u[0] - nearest->u_anchor[0]}, {solution}, region) ||
+        !validate_region(region, {u[0] - nearest->u_anchor[0]})) {
       return;
     }
     add_region(std::move(region));
   }
 
-  // Init-time atlas seeding: probe the LP at the native glucose uptake
-  // bound and half of it, certify a region, validate it at the midpoint
-  // against a fresh solve, then extend coverage toward u = 0 by halving.
+  // The active parametric dimensions, in registry order: coupled
+  // exchanges whose uptake law is not "none". D2 couples glucose only;
+  // D3 appends NH4 (mesh slot 4). Zero active dims is a valid state
+  // (defect D9): the atlas degenerates to the stored anchor solve.
+  void
+  rebuild_param_registry()
+  {
+    s_param_indices.clear();
+    if (s_glucose_exchange_index >= 0 && !BMXChemistry::fba_uptake_none) {
+      s_param_indices.push_back(s_glucose_exchange_index);
+    }
+  }
+
+  // Init-time atlas seeding over the ACTIVE params only (defects
+  // D10/D14). k == 0 (every coupled law "none"): one anchor solve at the
+  // native bounds serves every call verbatim -- no atlas, no probes.
+  // k == 1 (production default): probe the LP at the native glucose
+  // uptake bound and half of it, certify a region, validate it at the
+  // diagonal point against a fresh solve, then extend coverage toward
+  // u = 0 by halving. k >= 2: a product grid {u0, u0/2, u0/4, u0/8}^k of
+  // anchors, each admitted with axis probes (exercised from D3 on).
   // Any failure leaves s_parametric_ok = false (per-call solves, the
   // pre-parametric behavior), never wrong answers. Runs again on
   // restart (initialize_from_sbml re-entry): state is cleared first, so
@@ -1509,174 +2016,241 @@ namespace
     s_regions.clear();
     s_parametric_ok = false;
     s_infeasible_below = -1.0;
+    s_admission_floor.clear();
+    s_zero_dim_ok = false;
+    s_zero_dim_flux_by_id.clear();
+    s_repair_count = 0;
+    s_atlas_clock = 0;
 
     if (!BMXChemistry::fba_parametric) {
       return;
     }
-    if (s_glucose_exchange_index < 0) {
-      amrex::Print() << "FBA parametric cache disabled: no mesh-coupled "
-                        "glucose exchange reaction" << std::endl;
-      return;
-    }
-    const double u0 = -cache.reactions[s_glucose_exchange_index].lower_bound;
-    if (!std::isfinite(u0) || u0 <= 0.0) {
-      amrex::Print() << "FBA parametric cache disabled: non-positive or "
-                        "non-finite glucose uptake bound " << u0 << std::endl;
-      return;
-    }
+    rebuild_param_registry();
+    const std::size_t k = s_param_indices.size();
 
-    const FbaSolution solution_a = solve_lp_at_bound(-u0);
-    if (!solution_a.optimal || !solution_a.finite) {
-      amrex::Print() << "FBA parametric cache disabled: probe solve at u="
-                     << u0 << " failed" << std::endl;
-      return;
-    }
-    const double u_half = 0.5 * u0;
-    const FbaSolution solution_b = solve_lp_at_bound(-u_half);
-    if (!solution_b.optimal || !solution_b.finite) {
-      amrex::Print() << "FBA parametric cache disabled: probe solve at u="
-                     << u_half << " failed" << std::endl;
-      return;
-    }
-
-    FbaRegion region;
-    if (!build_region_core(solution_a.fluxes, solution_a.objective,
-                           solution_a.glucose_exchange, u0,
-                           solution_b, u_half, region)) {
-      amrex::Print() << "FBA parametric cache disabled: certificate failed "
-                        "between u=" << u_half << " and u=" << u0 << std::endl;
-      return;
-    }
-    s_regions.push_back(std::move(region));
-    const FbaRegion& first = s_regions.front();
-
-    // Midpoint validation at 0.75*u0: a fresh solve must agree with the
-    // affine map on the objective and the signed glucose exchange (the
-    // two values the mesh coupling consumes), and its own dual slope
-    // must reproduce the certificate. Other exchanges may differ where
-    // the LP has alternative optima (degenerate vertices, e.g. O2/H2O);
-    // their largest deviation is logged as information only.
-    const double u_mid = 0.75 * u0;
-    const FbaSolution solution_mid = solve_lp_at_bound(-u_mid);
-    bool midpoint_ok = solution_mid.optimal && solution_mid.finite;
-    if (midpoint_ok) {
-      const double t = u_mid - first.u_line;
-      const double mu_affine = first.obj_line + t * first.w_obj;
-      const double glc_affine = first.glc_line + t * first.w_glc;
-      midpoint_ok =
-        std::abs(mu_affine - solution_mid.objective) <=
-          1.0e-9 * std::max(1.0, std::abs(solution_mid.objective)) &&
-        std::abs(glc_affine - solution_mid.glucose_exchange) <=
-          1.0e-9 * std::max(1.0, std::abs(solution_mid.glucose_exchange)) &&
-        std::abs(solution_mid.glucose_reduced_cost + first.w_obj) <=
-          1.0e-6 * std::max(1.0, std::abs(first.w_obj));
-      double max_dev = 0.0;
-      std::string max_dev_id;
-      for (const int k : first.ledger_nnz) {
-        const std::size_t r = s_exchange_indices[k];
-        const double affine_k = first.v_line[r] + t * first.w[r];
-        const double dev = std::abs(affine_k - solution_mid.fluxes[r]);
-        if (dev > max_dev) {
-          max_dev = dev;
-          max_dev_id = s_exchange_ids[k];
+    if (k == 0) {
+      // Zero active dims: the LP is constant (every coupled bound sits
+      // at its native value), so the single stored anchor solve serves
+      // every call verbatim -- the pre-parametric bound-keyed cache
+      // behavior, bit-identical to the 1-D anchor path it replaces.
+      s_zero_dim_solution = solve_lp_at_bounds(
+        std::vector<std::pair<int, double>>{});
+      if (!s_zero_dim_solution.optimal || !s_zero_dim_solution.finite) {
+        amrex::Print() << "FBA parametric cache disabled: anchor solve at "
+                          "the native bounds failed" << std::endl;
+        return;
+      }
+      s_zero_dim_flux_by_id.reserve(cache.reactions.size());
+      for (std::size_t i = 0; i < cache.reactions.size(); ++i) {
+        s_zero_dim_flux_by_id.emplace(cache.reactions[i].id,
+                                      s_zero_dim_solution.fluxes[i]);
+      }
+      s_zero_dim_ledger.clear();
+      for (std::size_t e = 0; e < s_exchange_ids.size(); ++e) {
+        if (std::abs(s_zero_dim_solution.fluxes[s_exchange_indices[e]]) >=
+            1.0e-12) {
+          s_zero_dim_ledger.push_back(static_cast<int>(e));
         }
       }
-      amrex::Print() << "FBA parametric midpoint validation at u=" << u_mid
-                     << ": " << (midpoint_ok ? "PASS" : "FAIL")
-                     << " (max exchange dev " << max_dev;
-      if (!max_dev_id.empty()) {
-        amrex::Print() << " on " << max_dev_id;
-      }
-      amrex::Print() << ")" << std::endl;
-    }
-    if (!midpoint_ok) {
-      amrex::Print() << "FBA parametric cache disabled: midpoint validation "
-                        "failed; falling back to per-call LP solves"
-                     << std::endl;
-      s_regions.clear();
+      s_zero_dim_ok = true;
+      s_parametric_ok = true;
+      amrex::Print() << "FBA parametric: no active uptake laws (k=0); a"
+                        " single anchor solve serves all calls" << std::endl;
       return;
     }
 
-    // Extend coverage toward u = 0 by halving from the covered floor,
-    // tiling [floor, u0] with one region per probe. Each fresh probe is
-    // paired with the PREVIOUS probe rather than the u0 anchor: chords
-    // between distant anchors leave the bound box immediately outside
-    // their own anchor pair, so adjacent probes are used -- for any two
-    // optimal anchors the value function is concave in u and equals the
-    // secant at both ends while staying below the dual line everywhere,
-    // so z(u) = secant(u) across the whole segment; the interval walk may
-    // widen it further where the line stays feasible. Two clipping
-    // mechanisms make one-region coverage unreachable here (verified by
-    // instrumentation): with pFBA off, the +-1000 pseudo-bounds let the LP
-    // park ~1000-magnitude degenerate loop fluxes on different internal
-    // reactions at different u (e.g. one reaction carries v=998.7 at u0
-    // and v=0 at u0/2); with pFBA on the loops are gone (the L1 norm
-    // exactly halves with u) but the L1-optimal face is flat along the
-    // free exchanges (H2O/O2 can be rerouted through L1-neutral cycles),
-    // so the canonical fluxes still switch between alternative optima at
-    // different u and a chord is only feasible across its own segment.
-    // The tiling is the certified representation of that piecewise map.
-    // Halving reaches a noise floor near u0/2^13 where GLOP reduced-cost
-    // dust breaks the certificate; below that, runtime repair solves take
-    // over (cost parity with per-call solving).
-    int probes = 0;
-    FbaSolution solution_prev = solution_b;
-    double u_prev = u_half;
-    while (probes < 16) {
-      double floor_covered = std::numeric_limits<double>::infinity();
-      for (const auto& r : s_regions) {
-        floor_covered = std::min(floor_covered, r.u_lo);
+    std::vector<double> u0(k);
+    for (std::size_t j = 0; j < k; ++j) {
+      u0[j] = -cache.reactions[s_param_indices[j]].lower_bound;
+      if (!std::isfinite(u0[j]) || u0[j] <= 0.0) {
+        amrex::Print() << "FBA parametric cache disabled: non-positive or "
+                          "non-finite native uptake bound " << u0[j]
+                       << " for param " << j << std::endl;
+        return;
       }
-      if (!std::isfinite(floor_covered) || floor_covered <= 1.0e-12 * u0) {
-        break;
+    }
+    s_admission_floor.assign(k, -std::numeric_limits<double>::infinity());
+
+    const FbaSolution solution_a = solve_lp_at_bounds(u0);
+    if (!solution_a.optimal || !solution_a.finite) {
+      amrex::Print() << "FBA parametric cache disabled: anchor solve at the "
+                        "native bounds (u0=" << u0[0] << ") failed" << std::endl;
+      return;
+    }
+
+    if (k == 1) {
+      // Production default (glucose only): D1's exact halving loop,
+      // generalized to the k-D admission machinery. The first region
+      // pairs the u0 anchor with a probe at u0/2; it must build AND
+      // validate, else the atlas is disabled entirely (all-or-nothing,
+      // as in D1).
+      const double u0_1 = u0[0];
+      const std::vector<double> u_half = {0.5 * u0_1};
+      const FbaSolution solution_b = solve_lp_at_bounds(u_half);
+      if (!solution_b.optimal || !solution_b.finite) {
+        amrex::Print() << "FBA parametric cache disabled: probe solve at u="
+                       << u_half[0] << " failed" << std::endl;
+        return;
       }
-      const double u_next = 0.5 * floor_covered;
-      FbaSolution solution_c = solve_lp_at_bound(-u_next);
-      if (!solution_c.optimal || !solution_c.finite) {
-        amrex::Print() << "FBA parametric: probe solve at u=" << u_next
-                       << " failed; coverage stops at u=" << floor_covered
-                       << std::endl;
-        break;
+
+      const std::vector<double> delta_first = {u_half[0] - u0_1};
+      FbaRegion region;
+      if (!build_region_core(solution_a, u0, delta_first, {solution_b},
+                             region) ||
+          !validate_region(region, delta_first)) {
+        amrex::Print() << "FBA parametric cache disabled: certificate or "
+                          "validation failed between u=" << u_half[0]
+                       << " and u=" << u0_1 << std::endl;
+        s_regions.clear();
+        return;
       }
-      FbaRegion extra;
-      bool built = build_region_core(
-        solution_prev.fluxes, solution_prev.objective,
-        solution_prev.glucose_exchange, u_prev, solution_c, u_next, extra);
-      if (!built) {
-        // Fall back to the u0 anchor: its chord is far wider, so the
-        // secant slope is far less noise-amplified at tiny u (GLOP
-        // reduced-cost dust grows as the objective shrinks).
-        built = build_region_core(
-          solution_a.fluxes, solution_a.objective,
-          solution_a.glucose_exchange, u0, solution_c, u_next, extra);
+      add_region(std::move(region));
+
+      // Extend coverage toward u = 0 by halving from the covered floor,
+      // tiling the box with one region per probe. Each fresh probe is
+      // paired with the PREVIOUS probe rather than the u0 anchor: chords
+      // between distant anchors leave the bound box immediately outside
+      // their own anchor pair, so adjacent probes are used -- for any two
+      // optimal anchors the value function is concave in u and equals the
+      // secant at both ends while staying below the dual line everywhere,
+      // so z(u) = secant(u) across the whole segment; the box walk may
+      // widen it further where the line stays feasible. Two clipping
+      // mechanisms make one-region coverage unreachable here (verified by
+      // instrumentation): with pFBA off, the +-1000 pseudo-bounds let the
+      // LP park ~1000-magnitude degenerate loop fluxes on different
+      // internal reactions at different u (e.g. one reaction carries
+      // v=998.7 at u0 and v=0 at u0/2); with pFBA on the loops are gone
+      // (the L1 norm exactly halves with u) but the L1-optimal face is
+      // flat along the free exchanges (H2O/O2 can be rerouted through
+      // L1-neutral cycles), so the canonical fluxes still switch between
+      // alternative optima at different u and a chord is only feasible
+      // across its own segment. The tiling is the certified
+      // representation of that piecewise map. Halving reaches a noise
+      // floor near u0/2^13 where GLOP reduced-cost dust breaks the
+      // certificate; below that, runtime repair solves take over (cost
+      // parity with per-call solving).
+      int probes = 0;
+      FbaSolution solution_prev = solution_b;
+      std::vector<double> u_prev = u_half;
+      while (probes < 16) {
+        double floor_covered = std::numeric_limits<double>::infinity();
+        for (const auto& r : s_regions) {
+          floor_covered = std::min(floor_covered, r.box_lo[0]);
+        }
+        if (!std::isfinite(floor_covered) ||
+            floor_covered <= 1.0e-12 * u0_1) {
+          break;
+        }
+        const std::vector<double> u_next = {0.5 * floor_covered};
+        FbaSolution solution_c = solve_lp_at_bounds(u_next);
+        if (!solution_c.optimal || !solution_c.finite) {
+          amrex::Print() << "FBA parametric: probe solve at u=" << u_next[0]
+                         << " failed; coverage stops at u=" << floor_covered
+                         << std::endl;
+          break;
+        }
+        FbaRegion extra;
+        const std::vector<double> delta_next = {u_next[0] - u_prev[0]};
+        bool built =
+          build_region_core(solution_prev, u_prev, delta_next,
+                            {solution_c}, extra) &&
+          validate_region(extra, delta_next);
+        if (!built) {
+          // Fall back to the u0 anchor: its chord is far wider, so the
+          // secant slope is far less noise-amplified at tiny u (GLOP
+          // reduced-cost dust grows as the objective shrinks).
+          const std::vector<double> delta_wide = {u_next[0] - u0_1};
+          built = build_region_core(solution_a, u0, delta_wide, {solution_c},
+                                    extra) &&
+                  validate_region(extra, delta_wide);
+        }
+        if (!built) {
+          amrex::Print() << "FBA parametric: certificate failed below u="
+                         << floor_covered << "; coverage stops there"
+                         << std::endl;
+          break;
+        }
+        add_region(std::move(extra));
+        solution_prev = std::move(solution_c);
+        u_prev = u_next;
+        ++probes;
       }
-      if (!built) {
-        amrex::Print() << "FBA parametric: certificate failed below u="
-                       << floor_covered << "; coverage stops there" << std::endl;
-        break;
+    } else {
+      // k >= 2 (exercised from D3 on): product grid over the active
+      // params at {u0, u0/2, u0/4, u0/8}^k (manylp-style coverage
+      // seeding; repairs fill the gaps). Each anchor is admitted through
+      // the standard path with axis probes at half its own value. A
+      // failed anchor is skipped (its cell goes to repair solves); the
+      // atlas enables only if at least one region certifies.
+      const double grid_frac[4] = {1.0, 0.5, 0.25, 0.125};
+      const int n_grid = 4;
+      long total_anchors = 1;
+      for (std::size_t j = 0; j < k; ++j) {
+        total_anchors *= n_grid;
       }
-      add_region(std::move(extra));
-      solution_prev = std::move(solution_c);
-      u_prev = u_next;
-      ++probes;
+      std::vector<std::size_t> odom(k, 0);
+      long anchors_tried = 0;
+      long regions_built = 0;
+      while (anchors_tried < total_anchors) {
+        std::vector<double> u_vec(k);
+        for (std::size_t j = 0; j < k; ++j) {
+          u_vec[j] = grid_frac[odom[j]] * u0[j];
+        }
+        ++anchors_tried;
+        const FbaSolution anchor = solve_lp_at_bounds(u_vec);
+        if (anchor.optimal && anchor.finite) {
+          std::vector<double> delta(k);
+          for (std::size_t j = 0; j < k; ++j) {
+            delta[j] = -0.5 * u_vec[j];
+          }
+          FbaRegion region;
+          if (admit_region(anchor, u_vec, delta, region)) {
+            add_region(std::move(region));
+            ++regions_built;
+          }
+        }
+        // Odometer increment (last index fastest).
+        std::size_t j = k;
+        while (j > 0) {
+          --j;
+          if (++odom[j] < static_cast<std::size_t>(n_grid)) {
+            break;
+          }
+          odom[j] = 0;
+        }
+      }
+      if (regions_built == 0) {
+        amrex::Print() << "FBA parametric: no grid anchor certified (k=" << k
+                       << "); falling back to per-call LP solves" << std::endl;
+        return;
+      }
     }
 
     s_parametric_ok = true;
     amrex::Print() << "FBA parametric atlas: " << s_regions.size()
-                   << " region(s), " << probes << " extra probe(s)" << std::endl;
+                   << " region(s), k=" << k << std::endl;
     for (const auto& r : s_regions) {
-      std::size_t slope_support = 0;
-      for (const int k : r.ledger_nnz) {
-        if (r.w[s_exchange_indices[k]] != 0.0) {
-          ++slope_support;
-        }
+      amrex::Print() << "  u0=[";
+      for (std::size_t j = 0; j < k; ++j) {
+        amrex::Print() << (j ? ", " : "") << r.u_anchor[j];
       }
-      amrex::Print() << "  u in [" << r.u_lo << ", " << r.u_hi
-                     << "] u_line=" << r.u_line
-                     << " w_obj=" << r.w_obj
-                     << " s_glc=" << r.s_glc
+      amrex::Print() << "] box=[";
+      for (std::size_t j = 0; j < k; ++j) {
+        amrex::Print() << (j ? ", " : "") << "[" << r.box_lo[j] << ", "
+                       << r.box_hi[j] << "]";
+      }
+      amrex::Print() << "] w_obj=[";
+      for (std::size_t j = 0; j < k; ++j) {
+        amrex::Print() << (j ? ", " : "") << r.w_obj[j];
+      }
+      amrex::Print() << "] s_primary=[";
+      for (std::size_t j = 0; j < k; ++j) {
+        amrex::Print() << (j ? ", " : "") << r.s_primary[j];
+      }
+      amrex::Print() << "] final_stage=" << r.final_stage
                      << " ledger_support=" << r.ledger_nnz.size()
-                     << " (supp(w)=" << slope_support << ")" << std::endl;
+                     << " (supp(s)=" << r.support_rows.size() << ")"
+                     << std::endl;
     }
   }
 #endif
@@ -1785,14 +2359,15 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
 #ifdef BMX_USE_ORTOOLS
   // -------------------------------------------------------------------
   // Bounds-parametric LP cache (manylp-style; see the FbaRegion notes).
-  // The LP's only mesh-dependent input is the glucose exchange lower
-  // bound: every other bound, the stoichiometry and the objective come
-  // from the immutable SBML cache. The effective uptake limit u
-  // (computed below) is looked up in the certified region atlas built
-  // at init:
-  //   - exact anchor hit -> stored solve values, no arithmetic,
-  //   - inside a region  -> affine evaluation v(u) = v_line + (u-u_line)*w,
-  //   - outside          -> one real solve + atlas extension (repair).
+  // The LP's only mesh-dependent inputs are the coupled exchanges'
+  // lower bounds (D2: glucose; D3 adds NH4); every other bound, the
+  // stoichiometry and the objective come from the immutable SBML cache.
+  // The effective uptake-limit vector u (D2: the single glucose value)
+  // is looked up in the certified region atlas built at init:
+  //   - k = 0 active laws -> the stored anchor solve, verbatim,
+  //   - exact anchor hit  -> stored solve values, no arithmetic,
+  //   - inside a region   -> affine evaluation v(u) = v_line + S*t,
+  //   - outside           -> one real solve + atlas extension (repair).
   // chem_species.fba_parametric = 0 or fba_force_solve = 1 bypasses the
   // atlas and solves on every call (legacy / cross-check behavior).
   // -------------------------------------------------------------------
@@ -1847,8 +2422,38 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
     return {0.0, 0.0};
   }
 
-  const FbaRegion* region = find_region(u);
-  if (region != nullptr && u == region->u_line) {
+  if (s_zero_dim_ok) {
+    // k = 0: no active uptake laws -- every coupled bound sits at its
+    // native value, so the LP is constant and the stored anchor solve
+    // serves every call verbatim (bit-identical to D1's anchor-hit
+    // path, which served the same constant LP from the 1-region atlas).
+    if (BMXChemistry::fba_debug) {
+      amrex::Print() << "FBA A/C check (parametric anchor) A_in=" << particle.a_in
+                     << " A_out=" << particle.a_out
+                     << " area=" << particle.area
+                     << " vol=" << particle.volume
+                     << " cap=" << glucose_uptake_limit
+                     << std::endl;
+    }
+    accumulate_exchange_ledger_fn(
+      s_zero_dim_ledger, particle.volume, dt,
+      [](int k) { return s_zero_dim_solution.fluxes[s_exchange_indices[k]]; });
+    if (BMXChemistry::fba_debug) {
+      append_fba_debug_row(time, particle.particle_id, particle.cell_type,
+                           particle.a_in, particle.a_out, glucose_uptake_limit,
+                           s_zero_dim_solution.objective,
+                           s_zero_dim_solution.objective,
+                           s_zero_dim_flux_by_id);
+    }
+    return {static_cast<Real>(s_zero_dim_solution.objective),
+            static_cast<Real>(s_zero_dim_solution.glucose_exchange)};
+  }
+
+  // Active param vector (D2: the glucose limit alone; D3 appends NH4).
+  const std::vector<double> u_vec = {u};
+
+  const FbaRegion* region = find_region(u_vec);
+  if (region != nullptr && u_vec == region->u_anchor) {
     // Anchor fast path: the stored solve's own values, verbatim.
     if (BMXChemistry::fba_debug) {
       amrex::Print() << "FBA A/C check (parametric anchor) A_in=" << particle.a_in
@@ -1872,7 +2477,9 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
   }
 
   if (region != nullptr) {
-    // Affine path: evaluate the certified line at u.
+    // Affine path: evaluate the certified map at u (mu, glucose and the
+    // ledger fluxes are the anchor values plus the slope columns at
+    // t = u - anchor).
     if (BMXChemistry::fba_debug) {
       amrex::Print() << "FBA A/C check (parametric affine) A_in=" << particle.a_in
                      << " A_out=" << particle.a_out
@@ -1881,21 +2488,34 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
                      << " cap=" << glucose_uptake_limit
                      << std::endl;
     }
-    const double t = u - region->u_line;
-    const double mu_value = region->obj_line + t * region->w_obj;
-    const double glc_value = region->glc_line + t * region->w_glc;
+    const std::size_t kk = s_param_indices.size();
+    std::vector<double> t(kk);
+    double mu_value = region->obj_line;
+    double glc_value = region->glc_line;
+    for (std::size_t j = 0; j < kk; ++j) {
+      t[j] = u_vec[j] - region->u_anchor[j];
+      mu_value += t[j] * region->w_obj[j];
+      glc_value += t[j] * region->w_glc[j];
+    }
     accumulate_exchange_ledger_fn(
       region->ledger_nnz, particle.volume, dt,
-      [&region, t](int k) {
+      [&region, &t, kk](int k) {
         const std::size_t reaction_index = s_exchange_indices[k];
-        return region->v_line[reaction_index] + t * region->w[reaction_index];
+        double v = region->v_line[reaction_index];
+        for (std::size_t j = 0; j < kk; ++j) {
+          v += t[j] * region->slopes[reaction_index * kk + j];
+        }
+        return v;
       });
     if (BMXChemistry::fba_debug) {
       std::unordered_map<std::string, double> flux_by_id;
       flux_by_id.reserve(cache.reactions.size());
       for (std::size_t reaction_index = 0; reaction_index < cache.reactions.size(); ++reaction_index) {
-        flux_by_id.emplace(cache.reactions[reaction_index].id,
-                           region->v_line[reaction_index] + t * region->w[reaction_index]);
+        double v = region->v_line[reaction_index];
+        for (std::size_t j = 0; j < kk; ++j) {
+          v += t[j] * region->slopes[reaction_index * kk + j];
+        }
+        flux_by_id.emplace(cache.reactions[reaction_index].id, v);
       }
       append_fba_debug_row(time, particle.particle_id, particle.cell_type,
                            particle.a_in, particle.a_out, glucose_uptake_limit,
@@ -1905,6 +2525,11 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
   }
 
   // Repair: outside the atlas -- one real solve, then try to extend.
+  // The per-event line is the atlas-health tripwire (plan: log coverage
+  // misses + repair rate every run); repairs are rare by design.
+  ++s_repair_count;
+  amrex::Print() << "FBA parametric: coverage miss at u=" << u
+                 << " (repair #" << s_repair_count << ")" << std::endl;
   if (BMXChemistry::fba_debug) {
     amrex::Print() << "FBA A/C check (parametric repair) A_in=" << particle.a_in
                    << " A_out=" << particle.a_out
@@ -1913,7 +2538,7 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
                    << " cap=" << glucose_uptake_limit
                    << std::endl;
   }
-  FbaSolution solution = solve_lp_at_bound(-u);
+  FbaSolution solution = solve_lp_at_bounds(u_vec);
   if (!solution.optimal) {
     s_infeasible_below = std::max(s_infeasible_below, u);
     return {0.0, 0.0};  // helper printed the failure
@@ -1929,7 +2554,7 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
     }
     account_and_report(solution, flux_by_id, particle, time, dt, glucose_uptake_limit);
   }
-  extend_atlas(solution, u);
+  extend_atlas(solution, u_vec);
   return {static_cast<Real>(solution.objective),
           static_cast<Real>(solution.glucose_exchange)};
 #else
