@@ -58,6 +58,13 @@ namespace
     std::vector<std::string> metabolite_ids;
     std::unordered_map<std::string, int> metabolite_index;
     std::vector<ReactionData> reactions;
+    // Per-metabolite LP row adjacency: metabolite_terms[m] holds
+    // (reaction index, coefficient) pairs in reaction-ascending order --
+    // exactly the SetCoefficient call sequence the LP row build for
+    // metabolite m needs. Built once at load from the stoichiometry
+    // vectors; turns the LP row build from O(n_metabolites x n_reactions)
+    // into O(n_metabolites + nnz).
+    std::vector<std::vector<std::pair<int, double>>> metabolite_terms;
     std::unordered_map<std::string, std::string> lower_bound_ids;
     std::unordered_map<std::string, std::string> upper_bound_ids;
     std::unordered_map<std::string, double> parameter_values;
@@ -315,6 +322,7 @@ namespace
     cache.metabolite_ids.clear();
     cache.metabolite_index.clear();
     cache.reactions.clear();
+    cache.metabolite_terms.clear();
     cache.objective_coefficients.clear();
     cache.objective_is_maximize = true;
 
@@ -402,6 +410,22 @@ namespace
       const auto coefficient_iter = cache.objective_coefficients.find(reaction.id);
       if (coefficient_iter != cache.objective_coefficients.end()) {
         reaction.objective_coefficient = coefficient_iter->second;
+      }
+    }
+
+    // Per-metabolite LP row adjacency (see FbaCache::metabolite_terms).
+    // Appending each stoichiometry term to its metabolite's list while
+    // walking reactions in order reproduces, for every metabolite, the
+    // reaction-ascending SetCoefficient sequence of the per-metabolite
+    // scan it replaces in solve_lp_at_bound.
+    cache.metabolite_terms.assign(cache.metabolite_ids.size(), {});
+    for (std::size_t reaction_index = 0; reaction_index < cache.reactions.size(); ++reaction_index) {
+      for (const auto& term : cache.reactions[reaction_index].stoichiometry) {
+        if (term.first >= 0 &&
+            static_cast<std::size_t>(term.first) < cache.metabolite_terms.size()) {
+          cache.metabolite_terms[term.first].emplace_back(static_cast<int>(reaction_index),
+                                                          term.second);
+        }
       }
     }
 
@@ -602,6 +626,178 @@ namespace
     }
   }
 #endif
+
+#ifdef BMX_USE_ORTOOLS
+  // ---------------------------------------------------------------------
+  // Result of one LP solve at a fixed glucose lower bound. `optimal`
+  // reflects the solver status (OPTIMAL); `finite` additionally requires
+  // the two consumed values (objective, glucose exchange) to be finite.
+  // Callers must treat !optimal || !finite as "no usable solve".
+  // ---------------------------------------------------------------------
+  struct FbaSolution
+  {
+    bool optimal = false;
+    bool finite = false;
+    double objective = 0.0;
+    // Signed specific glucose exchange (mmol/gDW/hr), + = net uptake.
+    double glucose_exchange = 0.0;
+    std::vector<double> fluxes;           // cache.reactions order
+    std::vector<double> exchange_fluxes;  // s_exchange_ids order
+    // Ascending indices into exchange_fluxes with |flux| >= 1e-12.
+    std::vector<int> exchange_nnz;
+  };
+
+  // Solve the FBA LP with the glucose exchange variable's lower bound set
+  // to glucose_lower_bound (mmol/gDW/hr, negative = uptake capacity) and
+  // every other bound from the immutable SBML cache. Refactored verbatim
+  // from compute_fba_growth's fresh-solve path; the LP row build walks the
+  // precomputed per-metabolite adjacency (cache.metabolite_terms), which
+  // reproduces the reaction-ascending SetCoefficient sequence of the
+  // nested scan it replaces while dropping its O(n_metabolites x
+  // n_reactions) cost.
+  FbaSolution
+  solve_lp_at_bound(double glucose_lower_bound)
+  {
+    FbaSolution solution;
+
+    operations_research::MPSolver solver(
+      "bmx_fba_growth_lp",
+      operations_research::MPSolver::GLOP_LINEAR_PROGRAMMING);
+
+    const double infinity = solver.infinity();
+    std::vector<operations_research::MPVariable*> flux_variables;
+    flux_variables.reserve(cache.reactions.size());
+
+    for (std::size_t reaction_index = 0; reaction_index < cache.reactions.size(); ++reaction_index) {
+      const auto& reaction = cache.reactions[reaction_index];
+      double lower_bound = std::isfinite(reaction.lower_bound) ? reaction.lower_bound : -infinity;
+      const double upper_bound = std::isfinite(reaction.upper_bound) ? reaction.upper_bound : infinity;
+
+      if (static_cast<int>(reaction_index) == s_glucose_exchange_index) {
+        lower_bound = glucose_lower_bound;
+      }
+
+      flux_variables.push_back(solver.MakeNumVar(lower_bound, upper_bound, reaction.id));
+    }
+
+    for (std::size_t metabolite_index = 0; metabolite_index < cache.metabolite_ids.size(); ++metabolite_index) {
+      auto* constraint = solver.MakeRowConstraint(0.0, 0.0, cache.metabolite_ids[metabolite_index]);
+      for (const auto& term : cache.metabolite_terms[metabolite_index]) {
+        constraint->SetCoefficient(flux_variables[term.first], term.second);
+      }
+    }
+
+    auto* objective = solver.MutableObjective();
+    for (std::size_t reaction_index = 0; reaction_index < cache.reactions.size(); ++reaction_index) {
+      const double coefficient = cache.reactions[reaction_index].objective_coefficient;
+      if (coefficient != 0.0) {
+        objective->SetCoefficient(flux_variables[reaction_index], coefficient);
+      }
+    }
+
+    if (cache.objective_is_maximize) {
+      objective->SetMaximization();
+    } else {
+      objective->SetMinimization();
+    }
+
+    const auto status = solver.Solve();
+    if (status != operations_research::MPSolver::OPTIMAL) {
+      amrex::Print() << "FBA LP solve failed for model " << cache.model_path
+                     << " status=" << status << std::endl;
+      // A failed LP must not remove mass from the medium: report zero
+      // growth and zero exchange. The warning above surfaces persistent
+      // failures.
+      return solution;
+    }
+    solution.optimal = true;
+
+    solution.objective = objective->Value();
+    solution.fluxes.reserve(cache.reactions.size());
+    for (const auto* variable : flux_variables) {
+      solution.fluxes.push_back(variable->solution_value());
+    }
+
+    // Signed specific glucose exchange (mmol/gDW/hr): positive = net uptake
+    // from the medium, negative = net secretion back into the medium. The
+    // exchange reactions are written "met -->" so the LP flux sign is the
+    // opposite of the medium-side convention. No zero-clamp here: glucose
+    // secretion returns to the medium through the signed coupling.
+    if (s_glucose_exchange_index >= 0) {
+      solution.glucose_exchange = -solution.fluxes[s_glucose_exchange_index];
+    }
+
+    solution.exchange_fluxes.assign(s_exchange_ids.size(), 0.0);
+    for (std::size_t k = 0; k < s_exchange_indices.size(); ++k) {
+      solution.exchange_fluxes[k] = solution.fluxes[s_exchange_indices[k]];
+    }
+    solution.exchange_nnz.clear();
+    for (std::size_t k = 0; k < solution.exchange_fluxes.size(); ++k) {
+      if (!(std::abs(solution.exchange_fluxes[k]) < 1.0e-12)) {
+        solution.exchange_nnz.push_back(static_cast<int>(k));
+      }
+    }
+
+    if (!std::isfinite(solution.objective) || !std::isfinite(solution.glucose_exchange)) {
+      amrex::Print() << "FBA LP returned non-finite values (mu=" << solution.objective
+                     << " exchange=" << solution.glucose_exchange << "); ignoring this solve"
+                     << std::endl;
+      return solution;
+    }
+    solution.finite = true;
+
+    return solution;
+  }
+
+  // Per-call accounting after a fresh solve: exchange-flux ledger
+  // accumulation, debug stdout (objective value + nonzero exchange flux
+  // summary) and the per-particle tracking CSV row. Refactored verbatim
+  // from compute_fba_growth's fresh-solve path; flux_by_id is built by the
+  // caller, which also feeds the solve cache with it.
+  void
+  account_and_report(const FbaSolution& solution,
+                     const std::unordered_map<std::string, double>& flux_by_id,
+                     const ParticleInput& particle,
+                     Real time, Real dt,
+                     double glucose_uptake_limit)
+  {
+    // Exchange-flux ledger: accumulate this particle's mass-weighted moles
+    // exchanged with the medium, per exchange reaction.
+    accumulate_exchange_ledger(solution.exchange_fluxes, solution.exchange_nnz,
+                               particle.volume, dt);
+
+    if (BMXChemistry::fba_debug) {
+      amrex::Print() << "FBA objective value=" << solution.objective << std::endl;
+      amrex::Print() << "FBA exchange flux summary:";
+      bool printed_any_flux = false;
+      for (std::size_t reaction_index = 0; reaction_index < cache.reactions.size(); ++reaction_index) {
+        const auto& reaction = cache.reactions[reaction_index];
+        if (reaction.id.rfind("R_Ex_", 0) != 0 && reaction.id.rfind("EX_", 0) != 0) {
+          continue;
+        }
+
+        const double flux_value = solution.fluxes[reaction_index];
+        if (std::abs(flux_value) < 1.0e-12) {
+          continue;
+        }
+
+        if (!printed_any_flux) {
+          amrex::Print() << std::endl;
+          printed_any_flux = true;
+        }
+        amrex::Print() << "  " << reaction.id << "=" << flux_value << std::endl;
+      }
+      if (!printed_any_flux) {
+        amrex::Print() << " none" << std::endl;
+      }
+    }
+
+    if (BMXChemistry::fba_debug) {
+      append_fba_debug_row(time, particle.particle_id, particle.cell_type, particle.a_in, particle.a_out,
+                           glucose_uptake_limit, solution.objective, solution.objective, flux_by_id);
+    }
+  }
+#endif
 }
 
 void
@@ -762,105 +958,40 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
             static_cast<Real>(s_cached_glucose_exchange)};
   }
 
-  operations_research::MPSolver solver(
-    "bmx_fba_growth_lp",
-    operations_research::MPSolver::GLOP_LINEAR_PROGRAMMING);
-
-  const double infinity = solver.infinity();
-  std::vector<operations_research::MPVariable*> flux_variables;
-  flux_variables.reserve(cache.reactions.size());
-
-  for (const auto& reaction : cache.reactions) {
-    double lower_bound = std::isfinite(reaction.lower_bound) ? reaction.lower_bound : -infinity;
-    const double upper_bound = std::isfinite(reaction.upper_bound) ? reaction.upper_bound : infinity;
-
-    for (const auto& exchange_spec : mesh_exchange_map) {
-      if (reaction.id == exchange_spec.exchange_reaction) {
-        // Kinetically cap the uptake direction only (negative flux);
-        // secretion (positive flux) stays limited by the SBML upper bound.
-        // With fba_uptake_law = none the cap is skipped entirely and the
-        // bound is the SBML model's own native lower bound. The effective
-        // limit (glucose_uptake_limit) was precomputed above as the cache
-        // key: min(native bound, kinetic cap) == -max(lower_bound, -cap).
-        if (!BMXChemistry::fba_uptake_none) {
-          lower_bound = std::max(lower_bound, -glucose_cap);
-        }
-
-        if (BMXChemistry::fba_debug) {
-          amrex::Print() << "FBA A/C check A_in=" << particle.a_in
-                         << " A_out=" << particle.a_out
-                         << " area=" << particle.area
-                         << " vol=" << particle.volume
-                         << " cap=" << glucose_uptake_limit
-                         << std::endl;
-        }
-      }
-    }
-
-    flux_variables.push_back(solver.MakeNumVar(lower_bound, upper_bound, reaction.id));
+  if (BMXChemistry::fba_debug) {
+    amrex::Print() << "FBA A/C check A_in=" << particle.a_in
+                   << " A_out=" << particle.a_out
+                   << " area=" << particle.area
+                   << " vol=" << particle.volume
+                   << " cap=" << glucose_uptake_limit
+                   << std::endl;
   }
 
-  for (std::size_t metabolite_index = 0; metabolite_index < cache.metabolite_ids.size(); ++metabolite_index) {
-    auto* constraint = solver.MakeRowConstraint(0.0, 0.0, cache.metabolite_ids[metabolite_index]);
-    for (std::size_t reaction_index = 0; reaction_index < cache.reactions.size(); ++reaction_index) {
-      for (const auto& term : cache.reactions[reaction_index].stoichiometry) {
-        if (static_cast<std::size_t>(term.first) == metabolite_index) {
-          constraint->SetCoefficient(flux_variables[reaction_index], term.second);
-        }
-      }
-    }
-  }
-
-  auto* objective = solver.MutableObjective();
-  for (std::size_t reaction_index = 0; reaction_index < cache.reactions.size(); ++reaction_index) {
-    const double coefficient = cache.reactions[reaction_index].objective_coefficient;
-    if (coefficient != 0.0) {
-      objective->SetCoefficient(flux_variables[reaction_index], coefficient);
-    }
-  }
-
-  if (cache.objective_is_maximize) {
-    objective->SetMaximization();
-  } else {
-    objective->SetMinimization();
-  }
-
-  const auto status = solver.Solve();
-  if (status != operations_research::MPSolver::OPTIMAL) {
-    amrex::Print() << "FBA LP solve failed for model " << cache.model_path
-                   << " status=" << status << std::endl;
-    // A failed LP must not remove mass from the medium: report zero growth
-    // and zero exchange. The warning above surfaces persistent failures.
+  // The LP's glucose variable takes the effective uptake limit computed
+  // above: with the kinetic laws -glucose_uptake_limit ==
+  // max(native lower bound, -kinetic cap); with law = none it is the
+  // native bound itself (exact double negation). limit_known is false
+  // only for models whose native glucose exchange bound is non-finite;
+  // the pass-through then leaves the LP at the native bound.
+  FbaSolution solution = solve_lp_at_bound(
+    limit_known
+      ? -glucose_uptake_limit
+      : (s_glucose_exchange_index >= 0
+           ? cache.reactions[s_glucose_exchange_index].lower_bound
+           : 0.0));
+  if (!solution.optimal || !solution.finite) {
+    // A failed LP must not remove mass from the medium: report zero
+    // growth and zero exchange. The helper's warnings surface failures.
     return {0.0, 0.0};
   }
 
-  const double objective_value = objective->Value();
+  const double objective_value = solution.objective;
+  const double glucose_exchange = solution.glucose_exchange;
+
   std::unordered_map<std::string, double> flux_by_id;
   flux_by_id.reserve(cache.reactions.size());
   for (std::size_t reaction_index = 0; reaction_index < cache.reactions.size(); ++reaction_index) {
-    flux_by_id.emplace(cache.reactions[reaction_index].id, flux_variables[reaction_index]->solution_value());
-  }
-
-  // Signed specific glucose exchange (mmol/gDW/hr): positive = net uptake
-  // from the medium, negative = net secretion back into the medium. The
-  // exchange reactions are written "met -->" so the LP flux sign is the
-  // opposite of the medium-side convention. No zero-clamp here: glucose
-  // secretion returns to the medium through the signed coupling.
-  double glucose_exchange = 0.0;
-  for (const auto& exchange_spec : mesh_exchange_map) {
-    if (exchange_spec.mesh_component == 0) {
-      const auto flux_it = flux_by_id.find(exchange_spec.exchange_reaction);
-      if (flux_it != flux_by_id.end()) {
-        glucose_exchange = -flux_it->second;
-      }
-    }
-  }
-
-  if (!std::isfinite(objective_value) || !std::isfinite(glucose_exchange)) {
-    amrex::Print() << "FBA LP returned non-finite values (mu=" << objective_value
-                   << " exchange=" << glucose_exchange << "); ignoring this solve"
-                   << std::endl;
-    return {0.0, 0.0};
+    flux_by_id.emplace(cache.reactions[reaction_index].id, solution.fluxes[reaction_index]);
   }
 
   // Store the solve in the cache (dense exchange-flux vector in
@@ -868,16 +999,8 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
   // before accumulating this call's ledger row. Only OPTIMAL finite solves
   // reach this point, and the cache is only keyed when the effective
   // glucose bound was determinable.
-  s_cached_exchange_fluxes.assign(s_exchange_ids.size(), 0.0);
-  for (std::size_t k = 0; k < s_exchange_indices.size(); ++k) {
-    s_cached_exchange_fluxes[k] = flux_variables[s_exchange_indices[k]]->solution_value();
-  }
-  s_cached_exchange_nnz.clear();
-  for (std::size_t k = 0; k < s_cached_exchange_fluxes.size(); ++k) {
-    if (!(std::abs(s_cached_exchange_fluxes[k]) < 1.0e-12)) {
-      s_cached_exchange_nnz.push_back(static_cast<int>(k));
-    }
-  }
+  s_cached_exchange_fluxes = solution.exchange_fluxes;
+  s_cached_exchange_nnz = solution.exchange_nnz;
   if (limit_known) {
     s_cached_uptake_limit = glucose_uptake_limit;
     s_cached_objective = objective_value;
@@ -886,42 +1009,9 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
     s_cached_solve_valid = true;
   }
 
-  // Exchange-flux ledger: accumulate this particle's mass-weighted moles
-  // exchanged with the medium, per exchange reaction (shared with the
-  // cache-hit path above).
-  accumulate_exchange_ledger(s_cached_exchange_fluxes, s_cached_exchange_nnz,
-                             particle.volume, dt);
-
-  if (BMXChemistry::fba_debug) {
-    amrex::Print() << "FBA objective value=" << objective_value << std::endl;
-    amrex::Print() << "FBA exchange flux summary:";
-    bool printed_any_flux = false;
-    for (std::size_t reaction_index = 0; reaction_index < cache.reactions.size(); ++reaction_index) {
-      const auto& reaction = cache.reactions[reaction_index];
-      if (reaction.id.rfind("R_Ex_", 0) != 0 && reaction.id.rfind("EX_", 0) != 0) {
-        continue;
-      }
-
-      const double flux_value = flux_variables[reaction_index]->solution_value();
-      if (std::abs(flux_value) < 1.0e-12) {
-        continue;
-      }
-
-      if (!printed_any_flux) {
-        amrex::Print() << std::endl;
-        printed_any_flux = true;
-      }
-      amrex::Print() << "  " << reaction.id << "=" << flux_value << std::endl;
-    }
-    if (!printed_any_flux) {
-      amrex::Print() << " none" << std::endl;
-    }
-  }
-
-  if (BMXChemistry::fba_debug) {
-    append_fba_debug_row(time, particle.particle_id, particle.cell_type, particle.a_in, particle.a_out,
-                         glucose_uptake_limit, objective_value, objective_value, flux_by_id);
-  }
+  // Exchange-flux ledger, debug stdout and per-particle tracking CSV row
+  // (shared post-processing of a fresh solve).
+  account_and_report(solution, flux_by_id, particle, time, dt, glucose_uptake_limit);
 
   return {static_cast<Real>(objective_value), static_cast<Real>(glucose_exchange)};
 #else
