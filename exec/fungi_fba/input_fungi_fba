@@ -86,7 +86,9 @@ amr.regrid_int         = -1
 amr.par_ascii_int  = -1
 amr.par_ascii_file ="vis"
 
-amr.plot_int       = 1
+# Plot every 100 steps; set to 1 only for short debug runs (every-step
+# plots over a ~1M-step production run would write ~1M plotfile directories)
+amr.plot_int       = 100
 amr.plot_file      ="plt"
 
 amr.check_int      = -1
@@ -134,7 +136,9 @@ chem_species.kbv = 4000.0
 # their internal concentrations stay frozen. The abc_volume_growth_rate
 # particle plotfield remains as a frozen-state diagnostic only.
 chem_species.use_fba_growth = 1
-chem_species.fba_debug = 1
+# Per-particle FBA tracking CSV + per-call A/C stdout (set 1 only for short
+# debug runs; at colony scale it writes ~N_particles rows per step)
+chem_species.fba_debug = 0
 chem_species.fba_sbml_file = "MODEL1604280024.xml"
 
 # FBA-mesh glucose coupling (defaults shown; see bmx_chem.H):
@@ -154,12 +158,14 @@ chem_species.fba_uptake_law = none
 chem_species.fba_glucose_uptake_bound = 1.665
 # Cell dry-weight density (g/cm3) converting specific fluxes to moles
 chem_species.fba_gdw_density = 1.0
-# Mass-balance ledger: write every fba_ledger_int steps (0 disables)
-chem_species.fba_ledger_int = 1
+# Mass-balance ledger: write every fba_ledger_int steps (0 disables);
+# accumulation runs every step regardless, only the row write is cadenced
+chem_species.fba_ledger_int = 100
 chem_species.fba_ledger_file = "fba_mass_balance.csv"
 # Per-exchange-reaction flux ledger (long format; positive = net secretion
-# into the medium): write every fba_flux_int steps (0 disables)
-chem_species.fba_flux_int = 1
+# into the medium): write every fba_flux_int steps (0 disables); step_mol
+# then aggregates the steps since the previous write, cum_mol is unaffected
+chem_species.fba_flux_int = 100
 chem_species.fba_flux_file = "fba_exchange_fluxes.csv"
 # Nominal medium volume (cm3); when > 0 a cumulative-concentration column
 # cum_uM [µM] is added to the flux ledger for exometabolomics comparison

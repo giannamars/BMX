@@ -578,16 +578,21 @@ namespace
   // cached-solve paths of compute_fba_growth: add this particle's
   // mass-weighted exchange moles, with exchange_fluxes aligned to
   // s_exchange_ids. LP flux sign is kept (positive = net secretion into
-  // the medium, negative = net uptake); the threshold mirrors the debug
-  // summary (contributions below it are numerical dust).
+  // the medium, negative = net uptake). Only the precomputed nonzero
+  // entries are visited (nonzero_flux_indices holds the ascending indices
+  // with |flux| >= 1e-12, mirroring the debug-summary threshold that
+  // treats smaller contributions as numerical dust); the index list makes
+  // the per-particle cost O(nonzero fluxes) instead of O(all exchanges),
+  // which matters at colony scale.
   void
   accumulate_exchange_ledger(const std::vector<double>& exchange_fluxes,
+                             const std::vector<int>& nonzero_flux_indices,
                              Real particle_volume, Real dt)
   {
     const double mass_gdw = particle_volume * BMXChemistry::fba_gdw_density;
     const double step_hours = dt / Real(3600.0);
     if (mass_gdw > 0.0) {
-      for (std::size_t k = 0; k < exchange_fluxes.size(); ++k) {
+      for (const int k : nonzero_flux_indices) {
         const double flux_value = exchange_fluxes[k];
         if (std::abs(flux_value) < 1.0e-12) {
           continue;
@@ -711,6 +716,10 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
   static double s_cached_glucose_exchange = 0.0;
   static std::unordered_map<std::string, double> s_cached_flux_by_id;
   static std::vector<double> s_cached_exchange_fluxes;  // s_exchange_ids order
+  // Ascending indices into s_cached_exchange_fluxes with |flux| >= 1e-12;
+  // rebuilt with every fresh solve so it always pairs with the stored
+  // flux vector. Lets the ledger accumulate only live reactions.
+  static std::vector<int> s_cached_exchange_nnz;
 
   const double glucose_cap = BMXChemistry::fba_uptake_none
     ? 0.0
@@ -741,7 +750,8 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
                      << " cap=" << glucose_uptake_limit
                      << std::endl;
     }
-    accumulate_exchange_ledger(s_cached_exchange_fluxes, particle.volume, dt);
+    accumulate_exchange_ledger(s_cached_exchange_fluxes, s_cached_exchange_nnz,
+                               particle.volume, dt);
     if (BMXChemistry::fba_debug) {
       append_fba_debug_row(time, particle.particle_id, particle.cell_type,
                            particle.a_in, particle.a_out, glucose_uptake_limit,
@@ -862,6 +872,12 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
   for (std::size_t k = 0; k < s_exchange_indices.size(); ++k) {
     s_cached_exchange_fluxes[k] = flux_variables[s_exchange_indices[k]]->solution_value();
   }
+  s_cached_exchange_nnz.clear();
+  for (std::size_t k = 0; k < s_cached_exchange_fluxes.size(); ++k) {
+    if (!(std::abs(s_cached_exchange_fluxes[k]) < 1.0e-12)) {
+      s_cached_exchange_nnz.push_back(static_cast<int>(k));
+    }
+  }
   if (limit_known) {
     s_cached_uptake_limit = glucose_uptake_limit;
     s_cached_objective = objective_value;
@@ -873,7 +889,8 @@ compute_fba_growth(const ParticleInput& particle, Real time, Real dt)
   // Exchange-flux ledger: accumulate this particle's mass-weighted moles
   // exchanged with the medium, per exchange reaction (shared with the
   // cache-hit path above).
-  accumulate_exchange_ledger(s_cached_exchange_fluxes, particle.volume, dt);
+  accumulate_exchange_ledger(s_cached_exchange_fluxes, s_cached_exchange_nnz,
+                             particle.volume, dt);
 
   if (BMXChemistry::fba_debug) {
     amrex::Print() << "FBA objective value=" << objective_value << std::endl;
