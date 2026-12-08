@@ -12,10 +12,11 @@
 # Submit from this directory (the input reads ../fungi/fungi_init_cfg.dat):
 #   sbatch lawrencium_nh4.sbatch
 #
-# Budget: 2 h simulated = ~29k steps at fixed_dt = 0.25 s. At the measured
-# ~75k steps/h (small colony) this is well under an hour of wall time;
-# 2 h requested for queue safety. Outputs land here: plt*/ chk*/,
-# fba_mass_balance.csv, fba_exchange_fluxes.csv, and the log below.
+# Budget: 24 h simulated = ~345k steps at fixed_dt = 0.25 s. At the
+# measured ~0.02 s/step (1 particle; grows modestly as the colony does)
+# this is ~2-3 h of wall time; 4 h requested for queue safety. Outputs
+# land here: plt*/ chk*/, fba_mass_balance.csv, fba_exchange_fluxes.csv,
+# and the log below.
 
 #SBATCH --job-name=bmx_nh4
 #SBATCH --account=<YOUR-LRC-ACCOUNT>   # <-- set to your LRC project account
@@ -25,7 +26,7 @@
 #SBATCH --ntasks=8
 #SBATCH --cpus-per-task=2
 #SBATCH --mem=32g
-#SBATCH --time=02:00:00
+#SBATCH --time=04:00:00
 
 set -euo pipefail
 cd "$SLURM_SUBMIT_DIR"

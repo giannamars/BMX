@@ -1,16 +1,26 @@
-# NH4+-active diagnostics (shakedown) configuration.
+# NH4+-active diagnostics (shakedown) configuration, fully coupled k=2.
 # Derived from input_fungi_fba; differences:
 #   * mesh slot 4 relabeled F -> N, with NH4 diffusion and a seeded
 #     concentration (the template keeps the slot inert at 0)
 #   * fba_nh4_uptake_law = linear (rate 2.0e-5): NH4 uptake capped at
 #     fba_nh4_transfer_rate*area*[N] and coupled to mesh slot 4
-#   * bmx.stop_time = 7200 s: 2 h simulated shakedown (~29k steps at
-#     fixed_dt = 0.25 s) -- enough for the depletion halo to form and
-#     the ledger identity to be checked over thousands of steps
-#   * amr.plot_int = 400, amr.check_int = 10000
-# Everything else (geometry, glucose coupling = none at bound 1.665,
-# DEM, solver settings) is identical to the template. Cluster workflow:
-# lawrencium_nh4.sbatch.
+#   * glucose coupling = linear (rate 2.0e-5) as well: BOTH uptake bounds
+#     follow the mesh (the k=2 parametric configuration; needs the
+#     30c92ae projection fix or later)
+#   * the starter particle begins INSIDE the glucose medium
+#     (fungi_init_cfg_medium.dat: z = 0.0745 vs the template cfg's 0.0752
+#     just above the table). The 30 um starter already sits at
+#     seg_split_length, so fed growth (mu ~ 0.25-0.29/hr) divides it
+#     within ~the first simulated hour and the colony takes off at the
+#     validated ~0.09-0.10/hr (tips double per tip-cycle): roughly 10
+#     particles by 24 h, ~100 by 48 h
+#   * bmx.stop_time = 86400 s: 24 h simulated (~345k steps at
+#     fixed_dt = 0.25 s) -- enough to watch the colony grow while the
+#     depletion halos form and the ledger identity is checked over
+#     tens of thousands of steps
+#   * amr.plot_int = 2000, amr.check_int = 10000
+# Everything else (geometry, DEM, solver settings) is identical to the
+# template. Cluster workflow: lawrencium_nh4.sbatch.
 #_______________________________________________________________________
 
 # Miscellaneous parameters
@@ -29,10 +39,10 @@ amrex.fpe_trap_invalid = 1
 
 bmx.fixed_dt = 0.25
 
-# 2 h simulated (BMX time is seconds). max_step is the absolute safety
-# bound: 30000 * 0.25 s = 7500 s > stop_time, so stop_time binds first.
-bmx.stop_time = 7200.0
-bmx.max_step = 30000
+# 24 h simulated (BMX time is seconds). max_step is the absolute safety
+# bound: 400000 * 0.25 s = 100000 s > stop_time, so stop_time binds first.
+bmx.stop_time = 86400.0
+bmx.max_step = 400000
 
 dem.solve = bacteria
 bmx.particle_init_type = "AsciiFile"
@@ -85,7 +95,7 @@ amr.max_grid_size_z = 64
 fabarray.mfiter_tile_size = 1024 1024 1024
 
 # Particles: Maximum particle tile size
-particles.input_file = "../fungi/fungi_init_cfg.dat"
+particles.input_file = "../fungi/fungi_init_cfg_medium.dat"
 particles.tile_size = 1024 1024 1024
 
 #_______________________________________________________________________
@@ -104,13 +114,13 @@ amr.regrid_int         = -1
 amr.par_ascii_int  = -1
 amr.par_ascii_file ="vis"
 
-# Diagnostics cadence: every 400 steps = 100 s simulated -> 72 plotfiles
-# over the 2 h shakedown (smooth Amrvis movie of the metabolite fields)
-amr.plot_int       = 400
+# Diagnostics cadence: every 2000 steps = 500 s simulated -> ~43 plotfiles
+# over the 24 h run (smooth Amrvis movie of the metabolite fields)
+amr.plot_int       = 2000
 amr.plot_file      ="plt"
 
 # Restart insurance: checkpoint every 10000 steps (~42 min simulated,
-# ~5 checkpoints over the shakedown). NOTE: checkpoints written by
+# ~34 checkpoints over the run). NOTE: checkpoints written by
 # pre-NH4 builds are not restartable with this one (particle reals 45->47).
 amr.check_int      = 10000
 amr.check_file     ="chk"
@@ -184,9 +194,9 @@ chem_species.fba_sbml_file = "MODEL1604280024.xml"
 # (no kinetic cap; the LP's glucose bound is the SBML model's own native
 # bound, 1.0 mmol/gDW/hr for this model -- uptake emerges from the LP
 # optimum clamped by mesh availability)
-chem_species.fba_uptake_law = none
-#chem_species.fba_uptake_law = linear
-#chem_species.fba_transfer_rate = 2.0e-5
+chem_species.fba_uptake_law = linear
+#chem_species.fba_uptake_law = none
+chem_species.fba_transfer_rate = 2.0e-5
 #chem_species.fba_uptake_law = monod
 #chem_species.fba_monod_K = 2.0e-5
 #chem_species.fba_v_max = 0.11
