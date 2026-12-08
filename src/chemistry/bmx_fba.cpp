@@ -1587,12 +1587,16 @@ namespace
           s_min += std::min(lo, hi);
           s_max += std::max(lo, hi);
         }
-        if (lower_side == (cj > 0.0)) {
-          // lower&&cj>0 or upper&&cj<0: a lower bound on u_j via s_max.
-          box_lo[j] = std::max(box_lo[j], u_a[j] + (rhs - s_max) / cj);
+        // The direction that gives this row its best chance to hold is
+        // set by the ROW (lower-side rows are easiest to satisfy when
+        // the other terms are maximal, upper-side rows when minimal),
+        // NOT by cj's sign; k == 1 makes both empty sums, which is why
+        // the 1-D atlas was immune to picking the wrong one.
+        const double s_ext = lower_side ? s_max : s_min;
+        if ((lower_side && cj > 0.0) || (!lower_side && cj < 0.0)) {
+          box_lo[j] = std::max(box_lo[j], u_a[j] + (rhs - s_ext) / cj);
         } else {
-          // lower&&cj<0 or upper&&cj>0: an upper bound on u_j via s_min.
-          box_hi[j] = std::min(box_hi[j], u_a[j] + (rhs - s_min) / cj);
+          box_hi[j] = std::min(box_hi[j], u_a[j] + (rhs - s_ext) / cj);
         }
       }
     };
