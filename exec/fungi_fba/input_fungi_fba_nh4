@@ -9,15 +9,23 @@
 #     30c92ae projection fix or later)
 #   * the starter particle begins INSIDE the glucose medium
 #     (fungi_init_cfg_medium.dat: z = 0.0745 vs the template cfg's 0.0752
-#     just above the table). The 30 um starter already sits at
-#     seg_split_length, so fed growth (mu ~ 0.25-0.29/hr) divides it
-#     within ~the first simulated hour and the colony takes off at the
-#     validated ~0.09-0.10/hr (tips double per tip-cycle): roughly 10
-#     particles by 24 h, ~100 by 48 h
-#   * bmx.stop_time = 86400 s: 24 h simulated (~345k steps at
-#     fixed_dt = 0.25 s) -- enough to watch the colony grow while the
-#     depletion halos form and the ledger identity is checked over
-#     tens of thousands of steps
+#     just above the table). Fed growth (mu ~ 0.25-0.29/hr) takes the
+#     30 um starter to the 35 um split trigger within ~the first hour
+#     (the trigger is max_seg_length; the first split of the isolated
+#     starter makes two 17.5 um tips). Each tip split then cuts the
+#     parent back to seg_split_length (the bud starts at
+#     max_seg_length - seg_split_length = 20 um, cycle
+#     ln(35/20)/mu ~ 1.9 h at 15 um) AND the parent sprouts a side
+#     branch ~0.7 h later (branching_probability = 1e-4/step; branch
+#     tips start at a hardcoded 5 um, cycle 6.7 h) -- every split adds
+#     one net tip, so tips double per ~3-4 h generation: roughly 10
+#     particles by ~8 h, ~100 by ~20 h, and the ~5,000-segment colony
+#     by ~35-50 h idealized (halo throttling will lag these)
+#   * bmx.stop_time = 1.5e5 s: ~41.7 h simulated (~600k steps at
+#     fixed_dt = 0.25 s) -- sized to reach the ~5,000-segment colony at
+#     the 15 um + branching cycle (~35-50 h idealized from the single
+#     starter) while the ledger identity is checked over hundreds of
+#     thousands of steps
 #   * amr.plot_int = 2000, amr.check_int = 10000
 # Everything else (geometry, DEM, solver settings) is identical to the
 # template. Cluster workflow: lawrencium_nh4.sbatch.
@@ -39,10 +47,13 @@ amrex.fpe_trap_invalid = 1
 
 bmx.fixed_dt = 0.25
 
-# 24 h simulated (BMX time is seconds). max_step is the absolute safety
-# bound: 400000 * 0.25 s = 100000 s > stop_time, so stop_time binds first.
-bmx.stop_time = 86400.0
-bmx.max_step = 400000
+# ~41.7 h simulated (BMX time is seconds); sized for the ~5,000-segment
+# colony at the 15 um split cycle with branching on (tips double per
+# ~3-4 h generation; ~35-50 h idealized from the single starter).
+# max_step is the absolute safety bound: 620000 * 0.25 s = 155000 s >
+# stop_time, so stop_time binds first.
+bmx.stop_time = 150000.0
+bmx.max_step = 620000
 
 dem.solve = bacteria
 bmx.particle_init_type = "AsciiFile"
@@ -114,8 +125,8 @@ amr.regrid_int         = -1
 amr.par_ascii_int  = -1
 amr.par_ascii_file ="vis"
 
-# Diagnostics cadence: every 2000 steps = 500 s simulated -> ~43 plotfiles
-# over the 24 h run (smooth Amrvis movie of the metabolite fields)
+# Diagnostics cadence: every 2000 steps = 500 s simulated -> ~300 plotfiles
+# over the run (smooth Amrvis movie of the metabolite fields)
 amr.plot_int       = 2000
 amr.plot_file      ="plt"
 
@@ -152,7 +163,10 @@ fluid.surface_location = 0.0750
 # Reaction model parameters
 #
 chem_species.max_vol = 1.0e-12
-chem_species.seg_split_length = 30.0e-4
+# 15 um: a tip split cuts the parent back to 15 um and the new tip starts
+# at max_seg_length - split_len = 20 um -> tip cycle ln(35/20)/mu ~ 1.9 h
+# (vs 6.7 h at 30 um). The 35 um max_seg_length split trigger is unchanged.
+chem_species.seg_split_length = 15.0e-4
 chem_species.max_seg_length = 35.0e-4
 chem_species.max_seg_radius = 2.5e-4
 chem_species.k1 = 2.0e-5
@@ -256,7 +270,13 @@ chem_species.mass_transfer_A = 2.0e-5
 chem_species.mass_transfer_B = 2.0e-5
 chem_species.mass_transfer_C = 2.0e-5
 
-chem_species.branching_probability = 0.0000
+# 1e-4 per step per SECOND segment -> each split's parent sprouts a side
+# tip ~0.7 h later (hardcoded 5 um start; parent keeps its length, pays
+# from its radius). This is what makes tips double per generation:
+# without it the only tip multiplier is the 20% two-bud split
+# (splitting_probability gate) and the colony grows ~3-5x slower
+# (lambda ~0.07/hr, ~110 h to 5,000 segments).
+chem_species.branching_probability = 1.0e-4
 chem_species.splitting_probability = 0.2
 chem_species.fusion_probability = 0.01
 chem_species.max_fusion_separation = 6.0e-4
